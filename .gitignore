@@ -1,0 +1,22 @@
+# Stockfish binary (~103 MB) repoya konmaz: GitHub tek-dosya limiti (~100 MB)
+# ve web yukleme limiti nedeniyle plugin/script asil depoya sisirir.
+# Indirmek icin:  powershell -ExecutionPolicy Bypass -File download_stockfish.ps1
+*.exe
+*.zip
+
+# Indirilen / vendored Stockfish dagitimi (bridge exe'yi burada arar)
+stockfish/
+stockfish-windows-x86-64-universal/
+
+# Python
+__pycache__/
+*.pyc
+
+# Loglar / gecici
+*.log
+*.tmp
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

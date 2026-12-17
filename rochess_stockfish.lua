@@ -1,0 +1,1089 @@
+--[[===========================================================================
+    RoChess! x Stockfish 19   (Roblox / executor scripti)
+
+    Ne yapar:
+      1) Tahtanin anlik durumunu FEN'e cevirir
+         (birincil yol: oyunun kendi Chess.Engine.getFen() sonucu,
+          yedek yol: Board.Pieces gorsellerinden tahta okuma)
+      2) FEN'i localhost koprusune (stockfish_bridge.py) gonderir,
+         kopru Stockfish 19'u UCI ile calistirip en iyi hamleyi doner.
+         Kopru kapaliysa gomulu Luau motoru devreye girer.
+      3) En iyi hamleyi F9 (Developer Console / cikti) penceresine yazar:
+             [RoChess x Stockfish] En iyi hamle: e2e4 (e4)
+
+    Kurulum (2 adim):
+      1) Bilgisayarda:  python stockfish_bridge.py
+             (exe yoksa once:  powershell -ExecutionPolicy Bypass -File download_stockfish.ps1)
+      2) Bu dosyayi executor ile calistir (orn. Madium workspace).
+
+    Kullanim:
+      - Sira sizdeyken hamle degisince otomatik analiz edip yazar.
+      - RightShift tusu: sira kimde olursa olsun aninda analiz.
+      - Yeniden calistirmak eski surumu durdurur. Durdurma:
+            RoChessStockfish.stop()   -- executor konsolunda
+
+    NOT: Bu bir executor scriptidir; `request`/`getgc` gibi executor
+    fonksiyonlarina erisebilen bir ortamda calistirilmalidir.
+===========================================================================]]
+
+local CONFIG = {
+    -- Kopru (stockfish_bridge.py) -----------------------------------------
+    BridgeUrl    = "http://127.0.0.1:8765/bestmove",
+    UseBridge    = true,     -- false: direkt dahili Luau motorunu kullan
+    MovetimeMs   = 500,      -- Stockfish dusunme suresi (ms)
+    Depth        = nil,      -- ornegin 18; nil = MovetimeMs kullan
+    SkillLevel   = nil,      -- 0..20, nil = tam guc (20)
+
+    -- Dahili yedek motor ---------------------------------------------------
+    FallbackDepth   = 4,     -- iterative deepening azami derinligi
+    FallbackTimeMs  = 2500,  -- yedek motor zaman limiti
+
+    -- Otomatik analiz ------------------------------------------------------
+    AutoAnalyze      = true,
+    AutoOnlyMyTurn   = true, -- sadece benim siiramda otomatik analiz et
+    PollInterval     = 0.5,  -- tahta kontrol araligi (sn)
+    Hotkey           = Enum.KeyCode.RightShift,
+    EngineScanCooldownSec = 2, -- canli Engine GC taramalari arasi minimum sure
+
+    -- Engine FEN'i bulunamazsa UI'dan kurulan FEN icin varsayilanlar ------
+    FallbackSide = "auto",   -- "auto": hamle paritesinden tahmin et
+}
+
+--===========================================================================
+-- Servisler / ortam
+--===========================================================================
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+local genv = {}
+if type(getgenv) == "function" then
+    local ok, v = pcall(getgenv)
+    if ok and type(v) == "table" then genv = v end
+end
+
+local TAG = "[RoChess x Stockfish]"
+local function logMsg(msg) print(TAG .. " " .. msg) end
+local function warnMsg(msg) warn(TAG .. " " .. msg) end
+
+local lastWarnAt = {}
+local function warnThrottled(key, msg, cooldown)
+    cooldown = cooldown or 10
+    local now = os.clock()
+    if now - (lastWarnAt[key] or -1e9) < cooldown then return end
+    lastWarnAt[key] = now
+    warnMsg(msg)
+end
+
+-- Eski surumu durdur (cift calisma korumasi)
+if genv.RoChessStockfish and genv.RoChessStockfish.stop then
+    pcall(genv.RoChessStockfish.stop)
+    print(TAG .. " Eski surum durduruldu, yeni surum yukleniyor...")
+end
+
+--===========================================================================
+-- Satranc cekirdegi (FEN parse + legal hamle uretimi + SAN + arama)
+-- Kare modeli: sq = rank*8 + file ; file 0='a' .. 7='h', rank 0=rank1 .. 7=rank8
+-- Tas modeli:  pozitif = beyaz, negatif = siyah; mutlak: 1=p 2=n 3=b 4=r 5=q 6=k
+--===========================================================================
+local PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING = 1, 2, 3, 4, 5, 6
+local ABS_BY_CHAR = { p = PAWN, n = KNIGHT, b = BISHOP, r = ROOK, q = QUEEN, k = KING }
+local CHAR_BY_ABS = { [PAWN] = "p", [KNIGHT] = "n", [BISHOP] = "b", [ROOK] = "r", [QUEEN] = "q", [KING] = "k" }
+local SAN_LETTER = { [KNIGHT] = "N", [BISHOP] = "B", [ROOK] = "R", [QUEEN] = "Q", [KING] = "K" }
+local VALUES = { [PAWN] = 100, [KNIGHT] = 320, [BISHOP] = 330, [ROOK] = 500, [QUEEN] = 950, [KING] = 20000 }
+
+local KNIGHT_OFFS = { { 1, 2 }, { 2, 1 }, { 2, -1 }, { 1, -2 }, { -1, -2 }, { -2, -1 }, { -2, 1 }, { -1, 2 } }
+local KING_OFFS = { { 1, 0 }, { 1, 1 }, { 0, 1 }, { -1, 1 }, { -1, 0 }, { -1, -1 }, { 0, -1 }, { 1, -1 } }
+local ROOK_DIRS = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+local BISHOP_DIRS = { { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } }
+
+local sqFile, sqRank = {}, {}
+for sq = 0, 63 do sqFile[sq] = sq % 8; sqRank[sq] = math.floor(sq / 8) end
+
+local function sqName(sq)
+    return string.char(97 + sqFile[sq]) .. tostring(sqRank[sq] + 1)
+end
+local function parseSq(s) -- "e4" -> sq
+    local f = string.byte(s, 1) - 97
+    local r = tonumber(string.sub(s, 2, 2)) - 1
+    if f < 0 or f > 7 or r < 0 or r > 7 then return nil end
+    return r * 8 + f
+end
+
+local function isAttacked(board, sq, bySide)
+    local f, r = sqFile[sq], sqRank[sq]
+    -- piyonlar
+    local pr = r - bySide
+    if pr >= 0 and pr <= 7 then
+        for _, df in ipairs({ -1, 1 }) do
+            local pf = f + df
+            if pf >= 0 and pf <= 7 and board[pr * 8 + pf + 1] == bySide * PAWN then
+                return true
+            end
+        end
+    end
+    -- atlar
+    for _, o in ipairs(KNIGHT_OFFS) do
+        local nf, nr = f + o[1], r + o[2]
+        if nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 and board[nr * 8 + nf + 1] == bySide * KNIGHT then
+            return true
+        end
+    end
+    -- kral
+    for _, o in ipairs(KING_OFFS) do
+        local nf, nr = f + o[1], r + o[2]
+        if nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 and board[nr * 8 + nf + 1] == bySide * KING then
+            return true
+        end
+    end
+    -- kayan taslar
+    for _, d in ipairs(ROOK_DIRS) do
+        local nf, nr = f + d[1], r + d[2]
+        while nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 do
+            local p = board[nr * 8 + nf + 1]
+            if p ~= 0 then
+                if p == bySide * ROOK or p == bySide * QUEEN then return true end
+                break
+            end
+            nf, nr = nf + d[1], nr + d[2]
+        end
+    end
+    for _, d in ipairs(BISHOP_DIRS) do
+        local nf, nr = f + d[1], r + d[2]
+        while nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 do
+            local p = board[nr * 8 + nf + 1]
+            if p ~= 0 then
+                if p == bySide * BISHOP or p == bySide * QUEEN then return true end
+                break
+            end
+            nf, nr = nf + d[1], nr + d[2]
+        end
+    end
+    return false
+end
+
+local function kingSqOf(board, side)
+    for sq = 0, 63 do
+        if board[sq + 1] == side * KING then return sq end
+    end
+    return nil
+end
+local function inCheck(state, side)
+    local ksq = kingSqOf(state.board, side)
+    if not ksq then return false end
+    return isAttacked(state.board, ksq, -side)
+end
+
+local function fenToState(fen)
+    if type(fen) ~= "string" then return nil end
+    local placement, sideCh, castCh, epCh, halfCh, fullCh =
+        fen:match("^([^%s]+)%s+(%a)%s+([^%s]+)%s+([^%s]+)%s+(%d+)%s+(%d+)$")
+    if not placement then
+        -- 4 parcali (yarim/fullmove eksik) FEN'lere de izin ver
+        placement, sideCh, castCh, epCh = fen:match("^([^%s]+)%s+(%a)%s+([^%s]+)%s+([^%s]+)$")
+        halfCh, fullCh = "0", "1"
+    end
+    if not placement then return nil end
+    local st = { board = {}, side = (sideCh == "b") and -1 or 1, castling = 0,
+                 ep = -1, half = tonumber(halfCh) or 0, full = tonumber(fullCh) or 1 }
+    for i = 1, 64 do st.board[i] = 0 end
+    local rank = 7
+    for row in placement:gmatch("[^/]+") do
+        local file = 0
+        for i = 1, #row do
+            local c = row:sub(i, i)
+            if c:match("%d") then
+                file = file + tonumber(c)
+            else
+                local abs = ABS_BY_CHAR[c:lower()]
+                if not abs or file > 7 then return nil end
+                st.board[rank * 8 + file + 1] = (c == c:upper()) and abs or -abs
+                file = file + 1
+            end
+        end
+        rank = rank - 1
+    end
+    if castCh then
+        if castCh:find("K") then st.castling = st.castling + 1 end
+        if castCh:find("Q") then st.castling = st.castling + 2 end
+        if castCh:find("k") then st.castling = st.castling + 4 end
+        if castCh:find("q") then st.castling = st.castling + 8 end
+    end
+    if epCh and epCh ~= "-" then st.ep = parseSq(epCh) or -1 end
+    return st
+end
+
+local function placementToFen(fen) return (fen:match("^([^%s]+)") or "") end
+local function sideCharOfFen(fen) return fen:match("^%S+%s+(%a)") end
+
+-- hamleyi yeni duruma uygula (orijinal state degismez)
+local function applyMove(st, mv)
+    local nb = {}
+    for i = 1, 64 do nb[i] = st.board[i] end
+    local piece = nb[mv.f + 1]
+    local captured = 0
+    local isEp = mv.ep == true
+    if isEp then
+        local capSq = sqRank[mv.f] * 8 + sqFile[mv.t]
+        captured = math.abs(nb[capSq + 1])
+        nb[capSq + 1] = 0
+    elseif nb[mv.t + 1] ~= 0 then
+        captured = math.abs(nb[mv.t + 1])
+    end
+    nb[mv.f + 1] = 0
+    nb[mv.t + 1] = (mv.promo and mv.promo ~= 0) and (st.side * mv.promo) or piece
+
+    -- rok: kaleyi de tasi
+    if mv.castle then
+        if mv.t == 6 then nb[5 + 1] = nb[7 + 1]; nb[7 + 1] = 0         -- O-O beyaz: h1->f1
+        elseif mv.t == 2 then nb[3 + 1] = nb[0 + 1]; nb[0 + 1] = 0     -- O-O-O beyaz: a1->d1
+        elseif mv.t == 62 then nb[61 + 1] = nb[63 + 1]; nb[63 + 1] = 0 -- O-O siyah: h8->f8
+        elseif mv.t == 58 then nb[59 + 1] = nb[56 + 1]; nb[56 + 1] = 0 end -- O-O-O siyah: a8->d8
+    end
+
+    local castling = st.castling
+    if piece == KING then castling = castling - (castling % 4) end -- bit 1+2 dusur
+    if piece == -KING then castling = castling % 4 end               -- bit 4+8 dusur, 1+2 koru
+    -- kale hamlesi / kale dusmesi haklari dusurur: a1=0 h1=7 a8=56 h8=63
+    if mv.f == 7 or mv.t == 7 then castling = castling - (castling % 2) end
+    if mv.f == 0 or mv.t == 0 then castling = castling - (math.floor(castling / 2) % 2) * 2 end
+    if mv.f == 63 or mv.t == 63 then castling = castling - (math.floor(castling / 4) % 2) * 4 end
+    if mv.f == 56 or mv.t == 56 then castling = castling - (math.floor(castling / 8) % 2) * 8 end
+    if castling < 0 then castling = 0 end
+
+    local half = (math.abs(piece) == PAWN or captured ~= 0) and 0 or (st.half + 1)
+    local full = st.full + (st.side == -1 and 1 or 0)
+    local ep = -1
+    if mv.dbl then ep = (sqRank[mv.f] + st.side) * 8 + sqFile[mv.f] end
+    return { board = nb, side = -st.side, castling = castling, ep = ep, half = half, full = full }
+end
+
+local function genPseudo(st, capturesOnly)
+    local moves = {}
+    local board, side = st.board, st.side
+    local function add(f, t, promo, flags)
+        local mv = { f = f, t = t, promo = promo or 0,
+                     ep = flags and flags.ep or false, dbl = flags and flags.dbl or false,
+                     castle = flags and flags.castle or false }
+        mv.cap = mv.ep and PAWN or math.abs(board[t + 1])
+        table.insert(moves, mv)
+    end
+    for sq = 0, 63 do
+        local p = board[sq + 1]
+        if p ~= 0 and (p > 0) == (side > 0) then
+            local abs = math.abs(p)
+            local f, r = sqFile[sq], sqRank[sq]
+            if abs == PAWN then
+                local dir = side
+                local r1 = r + dir
+                local promoRank = (side == 1) and 7 or 0
+                if r1 >= 0 and r1 <= 7 then
+                    -- duz ilerleme
+                    if board[r1 * 8 + f + 1] == 0 and not capturesOnly then
+                        if r1 == promoRank then
+                            for _, pr in ipairs({ QUEEN, ROOK, BISHOP, KNIGHT }) do add(sq, r1 * 8 + f, pr) end
+                        else
+                            add(sq, r1 * 8 + f)
+                            local startRank = (side == 1) and 1 or 6
+                            local r2 = r + 2 * dir
+                            if r == startRank and board[r2 * 8 + f + 1] == 0 then
+                                add(sq, r2 * 8 + f, 0, { dbl = true })
+                            end
+                        end
+                    end
+                    -- caprazlar (+ en-pas)
+                    for _, df in ipairs({ -1, 1 }) do
+                        local nf = f + df
+                        if nf >= 0 and nf <= 7 then
+                            local t = r1 * 8 + nf
+                            local tp = board[t + 1]
+                            if tp ~= 0 and (tp > 0) ~= (side > 0) then
+                                if r1 == promoRank then
+                                    for _, pr in ipairs({ QUEEN, ROOK, BISHOP, KNIGHT }) do add(sq, t, pr) end
+                                else
+                                    add(sq, t)
+                                end
+                            elseif t == st.ep then
+                                local capSq = r * 8 + nf
+                                if board[capSq + 1] == -side * PAWN then
+                                    add(sq, t, 0, { ep = true })
+                                end
+                            end
+                        end
+                    end
+                end
+            elseif abs == KNIGHT or abs == KING then
+                for _, o in ipairs(abs == KNIGHT and KNIGHT_OFFS or KING_OFFS) do
+                    local nf, nr = f + o[1], r + o[2]
+                    if nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 then
+                        local t = nr * 8 + nf
+                        local tp = board[t + 1]
+                        if tp == 0 then
+                            if not capturesOnly then add(sq, t) end
+                        elseif (tp > 0) ~= (side > 0) then
+                            add(sq, t)
+                        end
+                    end
+                end
+            else -- fil / kale / vezir
+                local dirs = abs == BISHOP and BISHOP_DIRS or abs == ROOK and ROOK_DIRS or KING_OFFS
+                for _, d in ipairs(dirs) do
+                    local nf, nr = f + d[1], r + d[2]
+                    while nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 do
+                        local t = nr * 8 + nf
+                        local tp = board[t + 1]
+                        if tp == 0 then
+                            if not capturesOnly then add(sq, t) end
+                        else
+                            if (tp > 0) ~= (side > 0) then add(sq, t) end
+                            break
+                        end
+                        nf, nr = nf + d[1], nr + d[2]
+                    end
+                end
+            end
+        end
+    end
+    return moves
+end
+
+local function genLegal(st, capturesOnly)
+    local moves = {}
+    for _, mv in ipairs(genPseudo(st, capturesOnly)) do
+        if not inCheck(applyMove(st, mv), st.side) then
+            table.insert(moves, mv)
+        end
+    end
+    -- rok (rok hamleleri pseudo/legal filtresinden ayri uretilir)
+    if not capturesOnly then
+        local board, side = st.board, st.side
+        local home = (side == 1) and 0 or 56 -- e1=4, e8=60
+        local eSq = home + 4
+        if board[eSq + 1] == side * KING then
+            local enemy = -side
+            local kBit = (side == 1) and 1 or 4
+            local qBit = kBit * 2
+            if (math.floor(st.castling / kBit) % 2) == 1
+                and board[home + 5 + 1] == 0 and board[home + 6 + 1] == 0
+                and board[home + 7 + 1] == side * ROOK
+                and not isAttacked(board, eSq, enemy)
+                and not isAttacked(board, home + 5, enemy)
+                and not isAttacked(board, home + 6, enemy) then
+                table.insert(moves, { f = eSq, t = home + 6, promo = 0, castle = true, cap = 0 })
+            end
+            if (math.floor(st.castling / qBit) % 2) == 1
+                and board[home + 3 + 1] == 0 and board[home + 2 + 1] == 0 and board[home + 1 + 1] == 0
+                and board[home + 0 + 1] == side * ROOK
+                and not isAttacked(board, eSq, enemy)
+                and not isAttacked(board, home + 3, enemy)
+                and not isAttacked(board, home + 2, enemy) then
+                table.insert(moves, { f = eSq, t = home + 2, promo = 0, castle = true, cap = 0 })
+            end
+        end
+    end
+    return moves
+end
+
+-- Degerlendirme (beyaz lehine skor) ----------------------------------------
+local function evalWhite(st)
+    local score = 0
+    local bishops = { 0, 0 }
+    for sq = 0, 63 do
+        local p = st.board[sq + 1]
+        if p ~= 0 then
+            local abs = math.abs(p)
+            local f, r = sqFile[sq], sqRank[sq]
+            local sign = (p > 0) and 1 or -1
+            local bonus = 0
+            if abs == PAWN then
+                local adv = (p > 0) and (r - 1) or (6 - r) -- ilerleme (kendi baslangicindan)
+                bonus = math.max(0, adv) * 8
+                if f == 3 or f == 4 then bonus = bonus + math.max(0, adv) * 3 end -- merkez piyonu
+            elseif abs == KNIGHT then
+                local cd = math.abs(f - 3.5) + math.abs(r - 3.5)
+                bonus = math.floor((7 - cd) * 5)
+            elseif abs == BISHOP then
+                local cd = math.abs(f - 3.5) + math.abs(r - 3.5)
+                bonus = math.max(0, math.floor((7 - cd) * 2))
+                bishops[(p > 0) and 1 or 2] = bishops[(p > 0) and 1 or 2] + 1
+            elseif abs == ROOK then
+                bonus = ((p > 0 and r == 6) or (p < 0 and r == 1)) and 15 or 0
+            elseif abs == KING then
+                local homeRank = (p > 0) and 0 or 7
+                if r == homeRank then bonus = -math.floor(math.abs(f - 3.5) * 4)
+                else bonus = -math.floor((math.abs(f - 3.5) + math.abs(r - 3.5)) * 6) end
+            end
+            score = score + sign * (VALUES[abs] + bonus)
+        end
+    end
+    if bishops[1] >= 2 then score = score + 30 end
+    if bishops[2] >= 2 then score = score - 30 end
+    return score
+end
+
+local MATE = 100000
+
+local function orderMoves(moves, st)
+    for _, mv in ipairs(moves) do
+        local s = 0
+        if mv.cap and mv.cap ~= 0 then s = s + 10 * VALUES[mv.cap] - VALUES[math.abs(st.board[mv.f + 1])] / 10 end
+        if mv.promo and mv.promo ~= 0 then s = s + 9000 + VALUES[mv.promo] end
+        mv._ord = s
+    end
+    table.sort(moves, function(a, b) return a._ord > b._ord end)
+end
+
+local function qsearch(st, alpha, beta, ply, ctx)
+    local standPat = evalWhite(st) * st.side
+    local inChk = inCheck(st, st.side)
+    if not inChk then
+        if standPat >= beta then return beta end
+        if standPat > alpha then alpha = standPat end
+    end
+    if ply >= 10 then return standPat end
+    local moves = genLegal(st, not inChk)
+    if #moves == 0 then
+        if inChk then return -MATE + ply end
+        return standPat
+    end
+    orderMoves(moves, st)
+    for _, mv in ipairs(moves) do
+        ctx.nodes = ctx.nodes + 1
+        if ctx.nodes % 2048 == 0 and os.clock() > ctx.deadline then ctx.aborted = true end
+        if ctx.aborted then return alpha end
+        local sc = -qsearch(applyMove(st, mv), -beta, -alpha, ply + 1, ctx)
+        if ctx.aborted then return alpha end
+        if sc >= beta then return beta end
+        if sc > alpha then alpha = sc end
+    end
+    return alpha
+end
+
+local function negamax(st, depth, alpha, beta, ply, ctx)
+    if depth <= 0 then return qsearch(st, alpha, beta, ply, ctx) end
+    if st.half >= 100 then return 0 end
+    local moves = genLegal(st, false)
+    if #moves == 0 then
+        if inCheck(st, st.side) then return -MATE + ply end
+        return 0
+    end
+    orderMoves(moves, st)
+    local best = -math.huge
+    for _, mv in ipairs(moves) do
+        ctx.nodes = ctx.nodes + 1
+        if ctx.nodes % 2048 == 0 and os.clock() > ctx.deadline then ctx.aborted = true end
+        if ctx.aborted then return best end
+        local sc = -negamax(applyMove(st, mv), depth - 1, -beta, -alpha, ply + 1, ctx)
+        if ctx.aborted then return best end
+        if sc > best then best = sc end
+        if sc > alpha then alpha = sc end
+        if alpha >= beta then break end
+    end
+    return best
+end
+
+local function moveToUci(mv)
+    local s = sqName(mv.f) .. sqName(mv.t)
+    if mv.promo and mv.promo ~= 0 then s = s .. CHAR_BY_ABS[mv.promo] end
+    return s
+end
+
+-- Kok arama: iterative deepening, zaman limitine gore en son tamamlanan
+-- derinligin sonucunu kullanir.
+local function rootSearch(st, maxDepth, timeMs)
+    local moves = genLegal(st, false)
+    if #moves == 0 then return nil, nil, 0 end
+    orderMoves(moves, st)
+    local deadline = os.clock() + (timeMs or 1500) / 1000
+    local bestMove, bestScore, doneDepth = moves[1], nil, 0
+    for depth = 1, maxDepth do
+        local ctx = { nodes = 0, aborted = false, deadline = deadline }
+        local alpha = -math.huge
+        local curBest, curScore = nil, -math.huge
+        for _, mv in ipairs(moves) do
+            if mv == bestMove then mv._ord = (mv._ord or 0) + 1e9 end
+        end
+        table.sort(moves, function(a, b) return (a._ord or 0) > (b._ord or 0) end)
+        for _, mv in ipairs(moves) do
+            -- kokte tam pencere: hamle secimi sinir (bound) skorlarina kalmasin
+            local sc = -negamax(applyMove(st, mv), depth - 1, -math.huge, math.huge, 1, ctx)
+            if ctx.aborted then break end
+            if sc > curScore then curScore, curBest = sc, mv end
+            if sc > alpha then alpha = sc end
+        end
+        if not ctx.aborted and curBest then
+            bestMove, bestScore, doneDepth = curBest, curScore, depth
+            if alpha > MATE - 1000 then break end -- mat bulundu, erken cik
+        end
+        if ctx.aborted or os.clock() > deadline then break end
+    end
+    return bestMove, bestScore, doneDepth
+end
+
+local function parseUciMove(st, uci)
+    if type(uci) ~= "string" or #uci < 4 then return nil end
+    local f = parseSq(uci:sub(1, 2))
+    local t = parseSq(uci:sub(3, 4))
+    local promoCh = uci:sub(5, 5):lower()
+    local promoAbs = (promoCh ~= "") and ABS_BY_CHAR[promoCh] or 0
+    if not f or not t then return nil end
+    for _, mv in ipairs(genLegal(st, false)) do
+        if mv.f == f and mv.t == t and (mv.promo or 0) == (promoAbs or 0) then
+            return mv
+        end
+    end
+    return nil
+end
+
+local function toSan(st, mv)
+    if mv.castle then
+        local base = (sqFile[mv.t] == 6) and "O-O" or "O-O-O"
+        local ns = applyMove(st, mv)
+        if #genLegal(ns, false) == 0 and inCheck(ns, ns.side) then return base .. "#" end
+        if inCheck(ns, ns.side) then return base .. "+" end
+        return base
+    end
+    local piece = st.board[mv.f + 1]
+    local abs = math.abs(piece)
+    local isCap = (mv.cap and mv.cap ~= 0) or mv.ep
+    local parts = {}
+    if abs == PAWN then
+        if isCap then table.insert(parts, string.char(97 + sqFile[mv.f])) end
+    else
+        table.insert(parts, SAN_LETTER[abs])
+        local others = {}
+        for _, om in ipairs(genLegal(st, false)) do
+            if om.f ~= mv.f and om.t == mv.t and math.abs(st.board[om.f + 1]) == abs then
+                table.insert(others, om)
+            end
+        end
+        if #others > 0 then
+            local sameFile, sameRank = false, false
+            for _, om in ipairs(others) do
+                if sqFile[om.f] == sqFile[mv.f] then sameFile = true end
+                if sqRank[om.f] == sqRank[mv.f] then sameRank = true end
+            end
+            if not sameFile then
+                table.insert(parts, string.char(97 + sqFile[mv.f]))
+            elseif not sameRank then
+                table.insert(parts, tostring(sqRank[mv.f] + 1))
+            else
+                table.insert(parts, string.char(97 + sqFile[mv.f]) .. tostring(sqRank[mv.f] + 1))
+            end
+        end
+    end
+    if isCap then table.insert(parts, "x") end
+    table.insert(parts, sqName(mv.t))
+    if mv.promo and mv.promo ~= 0 then table.insert(parts, "=" .. SAN_LETTER[mv.promo]) end
+    local ns = applyMove(st, mv)
+    if #genLegal(ns, false) == 0 and inCheck(ns, ns.side) then
+        table.insert(parts, "#")
+    elseif inCheck(ns, ns.side) then
+        table.insert(parts, "+")
+    end
+    return table.concat(parts)
+end
+
+local function perft(st, depth)
+    if depth <= 0 then return 1 end
+    local moves = genLegal(st, false)
+    if depth == 1 then return #moves end
+    local nodes = 0
+    for _, mv in ipairs(moves) do
+        nodes = nodes + perft(applyMove(st, mv), depth - 1)
+    end
+    return nodes
+end
+
+--===========================================================================
+-- Tahta okuma: UI (Board.Pieces) + oyunun Engine FEN'i
+--===========================================================================
+local function findBoardGui()
+    local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+    local ui = pg and pg:FindFirstChild("ChessUI")
+    local root = ui and ui:FindFirstChild("Root")
+    return root and root:FindFirstChild("Board")
+end
+
+local function assetDigits(v)
+    if type(v) == "number" then return string.format("%.0f", v) end
+    if type(v) == "string" then return v:match("%d+") end
+    return nil
+end
+
+-- Config.PIECE_IMAGES: "wP" -> asset id ; Sprites.rect(code) -> atlas Rect
+local imageToFenChar, spriteOffsetToFenChar, spriteAssetIdStr
+local imageMapsBuilt = false
+local function buildImageMaps()
+    if imageMapsBuilt then return end
+    imageMapsBuilt = true
+    imageToFenChar, spriteOffsetToFenChar = {}, {}
+    local chessFolder = ReplicatedStorage:FindFirstChild("Chess")
+    if not chessFolder then return end
+    local okCfg, Config = pcall(require, chessFolder:FindFirstChild("Config"))
+    if okCfg and type(Config) == "table" then
+        spriteAssetIdStr = assetDigits(Config.SPRITE_ASSET_ID)
+        if type(Config.PIECE_IMAGES) == "table" then
+            for code, id in pairs(Config.PIECE_IMAGES) do
+                local d = assetDigits(id)
+                if d and #code == 2 then
+                    local letter = code:sub(2, 2)
+                    imageToFenChar[d] = (code:sub(1, 1) == "w") and letter:upper() or letter:lower()
+                end
+            end
+        end
+        local okSpr, Sprites = pcall(require, chessFolder:FindFirstChild("Sprites"))
+        if okSpr and type(Sprites) == "table" and type(Sprites.rect) == "function" then
+            for code in pairs(Config.PIECE_IMAGES or {}) do
+                local okR, rect = pcall(Sprites.rect, code)
+                if okR and rect and rect.Min then
+                    local letter = code:sub(2, 2)
+                    local ch = (code:sub(1, 1) == "w") and letter:upper() or letter:lower()
+                    spriteOffsetToFenChar[string.format("%.0f,%.0f", rect.Min.X, rect.Min.Y)] = ch
+                end
+            end
+        end
+    end
+end
+
+local function identifyPiece(label)
+    local imgId = assetDigits(label.Image)
+    if not imgId then return nil end
+    buildImageMaps()
+    if spriteAssetIdStr and imgId == spriteAssetIdStr then
+        local ok, off = pcall(function() return label.ImageRectOffset end)
+        if ok and off then
+            local key = string.format("%.0f,%.0f", off.X, off.Y)
+            return spriteOffsetToFenChar[key]
+        end
+        return nil
+    end
+    return imageToFenChar[imgId]
+end
+
+local function roundHalf(x) return math.floor(x + 0.5) end
+
+local function readCoords(boardGui)
+    local fileByCol, rankByRow = {}, {}
+    local coords = boardGui:FindFirstChild("Coords")
+    if coords then
+        for _, d in ipairs(coords:GetDescendants()) do
+            if d:IsA("TextLabel") then
+                local txt = d.Text:gsub("%s", "")
+                local col = roundHalf(d.Position.X.Scale * 8)
+                local row = roundHalf(d.Position.Y.Scale * 8)
+                if txt:match("^[a-h]$") then
+                    fileByCol[col] = string.byte(txt) - 97
+                elseif txt:match("^[1-8]$") then
+                    rankByRow[row] = tonumber(txt) - 1
+                end
+            end
+        end
+    end
+    return fileByCol, rankByRow
+end
+
+-- Donenler: placement(FEN tahta kismi) | nil, myColor("w"/"b"), unknowns{}, pieceCount
+local function uiPlacement(boardGui)
+    local piecesFolder = boardGui:FindFirstChild("Pieces")
+    if not piecesFolder then return nil, "w", {}, 0 end
+    local fileByCol, rankByRow = readCoords(boardGui)
+    local grid = {}
+    for i = 1, 64 do grid[i] = "." end
+    local unknowns, count = {}, 0
+    for _, child in ipairs(piecesFolder:GetChildren()) do
+        if child:IsA("ImageLabel") and child.Visible then
+            local colF = child.Position.X.Scale * 8
+            local rowF = child.Position.Y.Scale * 8
+            local col, row = roundHalf(colF), roundHalf(rowF)
+            local onGrid = math.abs(colF - col) < 0.25 and math.abs(rowF - row) < 0.25
+            if col >= 0 and col <= 7 and row >= 0 and row <= 7 and onGrid then
+                local file = fileByCol[col]
+                if file == nil then file = col end
+                local rank = rankByRow[row]
+                if rank == nil then rank = 7 - row end
+                local ch = identifyPiece(child)
+                if ch then
+                    grid[rank * 8 + file + 1] = ch
+                    count = count + 1
+                else
+                    local d = assetDigits(child.Image)
+                    if d then table.insert(unknowns, d) end
+                end
+            end
+        end
+    end
+    -- FEN placement stringi
+    local rows = {}
+    for rank = 7, 0, -1 do
+        local rowStr, empty = "", 0
+        for file = 0, 7 do
+            local ch = grid[rank * 8 + file + 1]
+            if ch == "." then
+                empty = empty + 1
+            else
+                if empty > 0 then rowStr = rowStr .. empty; empty = 0 end
+                rowStr = rowStr .. ch
+            end
+        end
+        if empty > 0 then rowStr = rowStr .. empty end
+        table.insert(rows, rowStr)
+    end
+    local placement = table.concat(rows, "/")
+    -- Yon: alt sira (row=7) rank1 ise beyaz bakis (ben beyazim), rank8 ise siyah
+    local myColor = "w"
+    if rankByRow[7] == 7 or rankByRow[0] == 0 then myColor = "b" end
+    return placement, myColor, unknowns, count, grid
+end
+
+local function inferCastling(grid)
+    local function at(file, rank) return grid[rank * 8 + file + 1] end
+    local s = ""
+    if at(4, 0) == "K" and at(7, 0) == "R" then s = s .. "K" end
+    if at(4, 0) == "K" and at(0, 0) == "R" then s = s .. "Q" end
+    if at(4, 7) == "k" and at(7, 7) == "r" then s = s .. "k" end
+    if at(4, 7) == "k" and at(0, 7) == "r" then s = s .. "q" end
+    return (s == "") and "-" or s
+end
+
+-- Oyunun canli Engine ornegini GC'de bul: ChessClient'in tuttugu engine,
+-- :getFen() ile tam FEN (castling/en-passant/sira/halfmove dahil) doner.
+local cachedEngine, lastEngineScan = nil, -1e9
+local engineModule = nil
+local function getEngineModule()
+    if engineModule then return engineModule end
+    local chessFolder = ReplicatedStorage:FindFirstChild("Chess")
+    local eng = chessFolder and chessFolder:FindFirstChild("Engine")
+    if eng then
+        local ok, m = pcall(require, eng)
+        if ok and type(m) == "table" then engineModule = m end
+    end
+    return engineModule -- nil ise sonraki taramada tekrar denenir (zehirli cache yok)
+end
+
+local function scanEngineCandidates()
+    local out = {}
+    if type(getgc) ~= "function" then return out end
+    local Eng = getEngineModule()
+    local okGc, gc = pcall(getgc, true)
+    if not okGc or type(gc) ~= "table" then return out end
+    for _, v in ipairs(gc) do
+        if type(v) == "table" then
+            local okShape, isEng = pcall(function()
+                if type(rawget(v, "board")) ~= "table" then return false end
+                if type(rawget(v, "side")) ~= "number" then return false end
+                if type(rawget(v, "castling")) ~= "number" then return false end
+                if type(rawget(v, "startFen")) ~= "string" then return false end
+                local mt = getmetatable(v)
+                if Eng == nil then return type(v.getFen) == "function" end
+                return mt == Eng or (mt ~= nil and mt.__index == Eng)
+            end)
+            if okShape and isEng then
+                local okFen, fen = pcall(function() return v:getFen() end)
+                if okFen and type(fen) == "string" and fen:find("/") then
+                    table.insert(out, { inst = v, fen = fen,
+                                        placement = placementToFen(fen),
+                                        ply = rawget(v, "ply") or 0 })
+                end
+            end
+        end
+    end
+    return out
+end
+
+local function findEngineFen(uiPlac)
+    -- once cache
+    if cachedEngine then
+        local ok, fen = pcall(function() return cachedEngine:getFen() end)
+        if ok and type(fen) == "string" then
+            if not uiPlac or placementToFen(fen) == uiPlac then
+                return fen
+            end
+        end
+        cachedEngine = nil
+    end
+    if os.clock() - lastEngineScan < CONFIG.EngineScanCooldownSec then return nil end
+    lastEngineScan = os.clock()
+    local cands = scanEngineCandidates()
+    local matches = {}
+    for _, c in ipairs(cands) do
+        if not uiPlac or c.placement == uiPlac then table.insert(matches, c) end
+    end
+    if #matches == 0 then return nil end
+    table.sort(matches, function(a, b) return a.ply > b.ply end)
+    cachedEngine = matches[1].inst
+    return matches[1].fen
+end
+
+-- Tam FEN cozumu ------------------------------------------------------------
+local assumedSide = "w" -- yedek UI yonteminde hamle paritesi takibi
+
+local function resolveFen(boardGui)
+    local placement, myColor, unknowns, count, grid = uiPlacement(boardGui)
+    buildImageMaps()
+    if placement and count >= 2 then
+        local engFen = findEngineFen(placement)
+        if engFen then
+            return engFen, "oyun Engine.getFen()", sideCharOfFen(engFen) or "w", myColor
+        end
+    end
+    -- UI okunamadiysa (orn. atlas set): en yuksek ply'li canli engine
+    if not placement or (count < 2 and #unknowns > 0) then
+        local engFen = findEngineFen(nil)
+        if engFen then
+            return engFen, "oyun Engine.getFen() (UI dogrulamasiz)",
+                   sideCharOfFen(engFen) or "w", myColor or "w"
+        end
+    end
+    if placement then
+        if #unknowns > 0 then
+            warnThrottled("unknownPieces",
+                "Bilinmeyen tas gorseli (" .. #unknowns .. " tas, ilk: " .. tostring(unknowns[1]) ..
+                "). Tas seti atlas tabanli olabilir; Engine FEN'i bulunamadigi icin UI yedegi kullaniliyor.", 30)
+        end
+        local side = CONFIG.FallbackSide
+        if side == "auto" or side == nil then side = assumedSide end
+        local castling = grid and inferCastling(grid) or "-"
+        local fen = placement .. " " .. side .. " " .. castling .. " - 0 1"
+        return fen, "UI yedegi (side=" .. side .. " varsayilan)", side, myColor
+    end
+    return nil, nil, nil, myColor
+end
+
+--===========================================================================
+-- Kopru (stockfish_bridge.py) ile iletisim
+--===========================================================================
+local function executorFn(...)
+    for _, name in ipairs({ ... }) do
+        local f = genv[name]
+        if type(f) == "function" then return f end
+        local ok, v = pcall(function() return _G[name] end)
+        if ok and type(v) == "function" then return v end
+    end
+    return nil
+end
+
+local function parseBestMoveBody(body)
+    if type(body) ~= "string" then return nil end
+    local ok, dec = pcall(function() return HttpService:JSONDecode(body) end)
+    if ok and type(dec) == "table" and type(dec.bestmove) == "string" then
+        return { uci = dec.bestmove, depth = dec.depth, score = dec.score, engine = dec.engine }
+    end
+    local bm = body:match('"bestmove"%s*:%s*"([^"]*)"')
+    if bm and bm ~= "" and bm ~= "null" then
+        return {
+            uci = bm,
+            depth = tonumber(body:match('"depth"%s*:%s*(%d+)')),
+            score = body:match('"score"%s*:%s*"([^"]*)"'),
+            engine = body:match('"engine"%s*:%s*"([^"]*)"'),
+        }
+    end
+    return nil
+end
+
+local function bridgeBestMove(fen)
+    if fen:find('"') or fen:find("\\") then return nil, "gecersiz FEN karakteri" end
+    local body = string.format('{"fen":"%s","movetime":%d', fen, CONFIG.MovetimeMs)
+    if CONFIG.Depth then body = body .. string.format(',"depth":%d', CONFIG.Depth) end
+    if CONFIG.SkillLevel then body = body .. string.format(',"skill":%d', CONFIG.SkillLevel) end
+    body = body .. "}"
+
+    local fn = executorFn("request", "http_request", "httprequest")
+    if type(fn) == "function" then
+        local ok, resp = pcall(fn, {
+            Url = CONFIG.BridgeUrl, Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" }, Body = body,
+        })
+        if ok and type(resp) == "table" and type(resp.Body) == "string" then
+            if resp.StatusCode and resp.StatusCode ~= 200 then
+                return nil, "kopru HTTP " .. tostring(resp.StatusCode) .. ": " .. resp.Body:sub(1, 120)
+            end
+            local r = parseBestMoveBody(resp.Body)
+            if r then return r end
+            return nil, "kopru cevabi cozumlenemedi: " .. resp.Body:sub(1, 120)
+        end
+        return nil, "request hata: " .. tostring(resp)
+    end
+
+    local httpgetFn = executorFn("httpget", "HttpGet", "http_get")
+    if type(httpgetFn) == "function" then
+        local enc = HttpService:UrlEncode(fen)
+        local url = CONFIG.BridgeUrl .. "?fen=" .. enc .. "&movetime=" .. tostring(CONFIG.MovetimeMs)
+        local ok, respBody = pcall(httpgetFn, url)
+        if ok and type(respBody) == "string" then
+            local r = parseBestMoveBody(respBody)
+            if r then return r end
+            return nil, "kopru cevabi cozumlenemedi: " .. respBody:sub(1, 120)
+        end
+        return nil, "httpget hata: " .. tostring(respBody)
+    end
+    return nil, "executor'da request/httpget bulunamadi"
+end
+
+--===========================================================================
+-- Analiz
+--===========================================================================
+local running, inFlight, lastAnalyzedFen = true, false, nil
+local analyzeNow -- forward
+
+local function doAnalyze(reason)
+    local boardGui = findBoardGui()
+    if not boardGui then
+        warnThrottled("noBoard", "Tahta bulunamadi (ChessUI.Root.Board). RoChess! masada oldugunu kontrol et.", 15)
+        return
+    end
+    local fen, source = resolveFen(boardGui)
+    if not fen then
+        warnThrottled("noFen", "FEN uretilemedi (tahta okunamadi).", 15)
+        return
+    end
+    logMsg("FEN (" .. tostring(source) .. "): " .. fen)
+    local st = fenToState(fen)
+    if not st then
+        warnMsg("FEN cozumlenemedi, analiz iptal: " .. fen)
+        return
+    end
+
+    local bestUci, bestMove, note, depthTxt, scoreTxt = nil, nil, nil, "?", "?"
+    local bridgeErr = nil
+    if CONFIG.UseBridge then
+        local res, err = bridgeBestMove(fen)
+        if res then
+            bestUci = res.uci
+            bestMove = parseUciMove(st, bestUci)
+            note = (res.engine or "Stockfish 19") .. " (kopru)"
+            depthTxt = res.depth and tostring(res.depth) or "?"
+            scoreTxt = res.score and tostring(res.score) or "?"
+        else
+            bridgeErr = err
+        end
+    end
+
+    if not bestUci then
+        if CONFIG.UseBridge then
+            warnThrottled("bridgeDown",
+                "Kopruye ulasilamadi (" .. tostring(bridgeErr) ..
+                "). Dahili Luau motoruna geciliyor. Kopru icin: python stockfish_bridge.py", 15)
+        end
+        local mv, sc, d = rootSearch(st, CONFIG.FallbackDepth, CONFIG.FallbackTimeMs)
+        if not mv then
+            warnMsg("Yasal hamle bulunamadi (mat/pat olabilir). FEN: " .. fen)
+            return
+        end
+        bestMove, bestUci = mv, moveToUci(mv)
+        note = "dahili Luau motoru (kopru kapali)"
+        depthTxt = tostring(d)
+        scoreTxt = sc and string.format("cp %d", sc) or "?"
+    end
+
+    local sanTxt = "?"
+    if bestMove then
+        local okSan, san = pcall(toSan, st, bestMove)
+        if okSan and san then sanTxt = san end
+    end
+    logMsg(string.format("En iyi hamle: %s (%s)", bestUci, sanTxt))
+    logMsg(string.format("Motor: %s | Derinlik: %s | Skor: %s (sira sahibine gore) | Tetik: %s",
+        note, depthTxt, scoreTxt, tostring(reason)))
+    lastAnalyzedFen = fen
+end
+
+analyzeNow = function(reason)
+    if inFlight then return false end
+    task.spawn(function()
+        inFlight = true
+        local ok, err = pcall(doAnalyze, reason)
+        if not ok then warnMsg("Analiz hatasi: " .. tostring(err)) end
+        inFlight = false
+    end)
+    return true
+end
+
+--===========================================================================
+-- Ana dongu: tahta degisimini izle + hotkey
+--===========================================================================
+local connections = {}
+local function stopAll()
+    running = false
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    connections = {}
+    if genv.RoChessStockfish then genv.RoChessStockfish = nil end
+end
+
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == CONFIG.Hotkey then
+        analyzeNow("sıcak tuş")
+    end
+end))
+
+task.spawn(function()
+    local lastPlacement = nil
+    while running do
+        local ok = pcall(function()
+            local boardGui = findBoardGui()
+            if boardGui then
+                local placement = uiPlacement(boardGui)
+                if placement and placement ~= lastPlacement then
+                    local first = (lastPlacement == nil)
+                    lastPlacement = placement
+                    if not first then
+                        assumedSide = (assumedSide == "w") and "b" or "w"
+                    end
+                    if CONFIG.AutoAnalyze and not inFlight then
+                        local fen, _src, side, myColor = resolveFen(boardGui)
+                        if fen and fen ~= lastAnalyzedFen then
+                            if not CONFIG.AutoOnlyMyTurn or not myColor or side == myColor then
+                                analyzeNow(first and "otomatik (açılış)" or "otomatik")
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+        if not ok then
+            -- tahta henuz yoksa sessizce bekle
+        end
+        task.wait(CONFIG.PollInterval)
+    end
+end)
+
+--===========================================================================
+-- Disariya acik API (executor konsolundan: RoChessStockfish.analyze())
+--===========================================================================
+genv.RoChessStockfish = {
+    stop = stopAll,
+    analyze = function() return analyzeNow("manuel (RoChessStockfish.analyze)") end,
+    version = "1.0.0",
+    config = CONFIG,
+    _test = {
+        scanEngines = scanEngineCandidates,
+        engineModuleType = function() return type(getEngineModule()) end,
+        findEngineFen = findEngineFen,
+        perftFen = function(fen, d)
+            local st = fenToState(fen)
+            return st and perft(st, d) or nil
+        end,
+        legalUci = function(fen)
+            local st = fenToState(fen)
+            if not st then return nil end
+            local out = {}
+            for _, mv in ipairs(genLegal(st, false)) do table.insert(out, moveToUci(mv)) end
+            table.sort(out)
+            return out
+        end,
+        bestMoveFromFen = function(fen, depth, timeMs)
+            local st = fenToState(fen)
+            if not st then return nil end
+            local mv, sc, d = rootSearch(st, depth or CONFIG.FallbackDepth, timeMs or CONFIG.FallbackTimeMs)
+            if not mv then return nil end
+            local okSan, san = pcall(toSan, st, mv)
+            return { uci = moveToUci(mv), san = okSan and san or "?", score = sc, depth = d }
+        end,
+    },
+}
+
+logMsg("Yuklendi. F9 konsoluna en iyi hamle yazilacak.")
+logMsg("Sicak tus: RightShift | Otomatik analiz: " .. (CONFIG.AutoAnalyze and "acik" or "kapali") ..
+       " | Kopru: " .. CONFIG.BridgeUrl)
