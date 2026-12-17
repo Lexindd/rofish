@@ -810,11 +810,18 @@ local function findEngineFen(uiPlac)
         cachedEngine = nil
     end
     if os.clock() - lastEngineScan < CONFIG.EngineScanCooldownSec then return nil end
-    lastEngineScan = os.clock()
-    local cands = scanEngineCandidates()
     local matches = {}
-    for _, c in ipairs(cands) do
-        if not uiPlac or c.placement == uiPlac then table.insert(matches, c) end
+    for attempt = 1, 2 do
+        lastEngineScan = os.clock()
+        local cands = scanEngineCandidates()
+        matches = {}
+        for _, c in ipairs(cands) do
+            if not uiPlac or c.placement == uiPlac then table.insert(matches, c) end
+        end
+        if #matches > 0 then break end
+        -- Ilk tarama bos donerse bir nefes bekleyip bir kez daha dene:
+        -- oyun canli Engine ornegini her an (yeniden) yaratiyor olabilir.
+        if attempt == 1 then task.wait(0.5) end
     end
     if #matches == 0 then return nil end
     table.sort(matches, function(a, b) return a.ply > b.ply end)
