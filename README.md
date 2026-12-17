@@ -22,7 +22,12 @@ hesaplar ve F9'a yazar:
 [RoChess x Stockfish] FEN (oyun Engine.getFen()): rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1
 [RoChess x Stockfish] En iyi hamle: e7e5 (e5)
 [RoChess x Stockfish] Motor: Stockfish 19 (köprü) | Derinlik: 18 | Skor: cp 22 (sıra sahibine göre) | Tetik: otomatik
+[RoChess x Stockfish] Ok cizildi: e7 -> e5
 ```
+
+En iyi hamle ayrıca tahtada, sağ tıklayıp sürükleyerek çizdiğin **plan okuyla**
+(oyunun kendi `BoardView` oku) gösterilir; yeni hamle yapıldığında oyun oku
+kendiliğinden temizler.
 
 - Sıra **sizdeyken** hamle yapıldığında otomatik analiz eder.
 - **`RightShift`**: sıra kimde olursa olsun o anki konum için anında analiz.
@@ -105,6 +110,9 @@ stockfish/                    ← indirilen exe buraya gelir (gitignore'lu)
 | `AutoOnlyMyTurn` | `true` | Otomatik analiz sadece benim sıramda |
 | `PollInterval` | `0.5` | Tahta yoklama aralığı (sn) |
 | `Hotkey` | `RightShift` | Manuel analiz tuşu |
+| `DrawArrow` | `true` | En iyi hamleyi tahtada sağ-tık oku olarak çiz |
+| `ArrowColor` | `nil` | Ok rengi; `nil` = oyun teması (turuncu) |
+| `ArrowAlpha` | `nil` | Ok opaklığı; `nil` = oyun varsayılanı (0.2) |
 | `FallbackDepth` / `FallbackTimeMs` | `4` / `2500` | Dahili motor limiti |
 
 Köprüyü de argümanla ayarlayabilirsin:

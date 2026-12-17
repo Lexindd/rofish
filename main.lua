@@ -10,6 +10,7 @@
          Kopru kapaliysa gomulu Luau motoru devreye girer.
       3) En iyi hamleyi F9 (Developer Console / cikti) penceresine yazar:
              [RoChess x Stockfish] En iyi hamle: e2e4 (e4)
+         ve hamleyi tahtada, sag tikla cizilen plan oku olarak cizer.
 
     Calistirma (loadstring, tek satir):
       loadstring(game:HttpGet("https://raw.githubusercontent.com/Lexindd/rofish/main/main.lua"))()
@@ -49,6 +50,11 @@ local CONFIG = {
     PollInterval     = 0.5,  -- tahta kontrol araligi (sn)
     Hotkey           = Enum.KeyCode.RightShift,
     EngineScanCooldownSec = 2, -- canli Engine GC taramalari arasi minimum sure
+
+    -- Tahta uzerinde ok (plan) ---------------------------------------------
+    DrawArrow   = true,  -- en iyi hamleyi oyunun sag-tik oku olarak ciz
+    ArrowColor  = nil,   -- nil: oyun temasi (turuncu); orn. Color3.fromRGB(80, 200, 80)
+    ArrowAlpha  = nil,   -- nil: oyun varsayilani (0.2)
 
     -- Engine FEN'i bulunamazsa UI'dan kurulan FEN icin varsayilanlar ------
     FallbackSide = "auto",   -- "auto": hamle paritesinden tahmin et
@@ -865,6 +871,77 @@ local function resolveFen(boardGui)
 end
 
 --===========================================================================
+-- Tahtada plan oku: oyunun BoardView:setArrow API'si (sag-tik oku ile ayni)
+-- BoardView kare numarasi: squareAt() cebirsel kareyi rank*8+file+1 olarak
+-- doner (a1=1 .. h8=64); bizim sq (0 tabanli) + 1 buna denk gelir.
+-- Ok anahtari "u" ile baslar: oyun clearAnnotations() ile hamlede temizler.
+--===========================================================================
+local ARROW_KEY = "ubestmove"
+local cachedBoardView = nil
+
+local function findBoardView(boardGui)
+    local wantLayer = boardGui and boardGui:FindFirstChild("Arrows")
+    if cachedBoardView then
+        local ok, valid = pcall(function()
+            local layer = rawget(cachedBoardView, "arrowLayer")
+            return type(rawget(cachedBoardView, "arrows")) == "table"
+                and typeof(layer) == "Instance" and layer.Parent ~= nil
+                and (wantLayer == nil or layer == wantLayer)
+        end)
+        if ok and valid then return cachedBoardView end
+        cachedBoardView = nil
+    end
+    if type(getgc) ~= "function" then return nil end
+    local okGc, gc = pcall(getgc, true)
+    if not okGc or type(gc) ~= "table" then return nil end
+    local fallback = nil
+    for _, v in ipairs(gc) do
+        if type(v) == "table" then
+            local okShape, isBv, layer = pcall(function()
+                if type(rawget(v, "arrows")) ~= "table" then return false end
+                local lay = rawget(v, "arrowLayer")
+                if typeof(lay) ~= "Instance" then return false end
+                local mt = getmetatable(v)
+                local idx = mt and mt.__index
+                if type(idx) ~= "table" or type(idx.setArrow) ~= "function" then return false end
+                return true, lay
+            end)
+            if okShape and isBv then
+                if wantLayer and layer == wantLayer then
+                    cachedBoardView = v
+                    return v
+                end
+                if not fallback then fallback = v end
+            end
+        end
+    end
+    cachedBoardView = fallback
+    return fallback
+end
+
+local function drawBestArrow(boardGui, fromSq, toSq)
+    local bv = findBoardView(boardGui)
+    if not bv then
+        warnThrottled("noBoardView", "BoardView ornegi bulunamadi, ok cizilemedi.", 15)
+        return false
+    end
+    local ok, err = pcall(function()
+        bv:setArrow(ARROW_KEY, fromSq + 1, toSq + 1, CONFIG.ArrowColor, CONFIG.ArrowAlpha)
+    end)
+    if not ok then
+        warnThrottled("drawArrowErr", "Ok cizilemedi: " .. tostring(err), 15)
+        return false
+    end
+    return true
+end
+
+local function clearBestArrow()
+    if cachedBoardView then
+        pcall(function() cachedBoardView:setArrow(ARROW_KEY, nil) end)
+    end
+end
+
+--===========================================================================
 -- Kopru (stockfish_bridge.py) ile iletisim
 --===========================================================================
 local function executorFn(...)
@@ -998,6 +1075,18 @@ local function doAnalyze(reason)
     logMsg(string.format("En iyi hamle: %s (%s)", bestUci, sanTxt))
     logMsg(string.format("Motor: %s | Derinlik: %s | Skor: %s (sira sahibine gore) | Tetik: %s",
         note, depthTxt, scoreTxt, tostring(reason)))
+    if CONFIG.DrawArrow then
+        local aFrom, aTo = nil, nil
+        if bestMove then
+            aFrom, aTo = bestMove.f, bestMove.t
+        elseif bestUci then
+            aFrom = parseSq(bestUci:sub(1, 2))
+            aTo = parseSq(bestUci:sub(3, 4))
+        end
+        if aFrom and aTo and aFrom ~= aTo and drawBestArrow(boardGui, aFrom, aTo) then
+            logMsg("Ok cizildi: " .. sqName(aFrom) .. " -> " .. sqName(aTo))
+        end
+    end
     lastAnalyzedFen = fen
 end
 
@@ -1018,6 +1107,7 @@ end
 local connections = {}
 local function stopAll()
     running = false
+    clearBestArrow()
     for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
     connections = {}
     if genv.RoChessStockfish then genv.RoChessStockfish = nil end
@@ -1073,6 +1163,9 @@ genv.RoChessStockfish = {
         scanEngines = scanEngineCandidates,
         engineModuleType = function() return type(getEngineModule()) end,
         findEngineFen = findEngineFen,
+        findBoardView = findBoardView,
+        drawBestArrow = drawBestArrow,
+        clearBestArrow = clearBestArrow,
         perftFen = function(fen, d)
             local st = fenToState(fen)
             return st and perft(st, d) or nil
