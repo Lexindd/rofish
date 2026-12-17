@@ -103,17 +103,18 @@ stockfish/                    ← indirilen exe buraya gelir (gitignore'lu)
 |---|---|---|
 | `BridgeUrl` | `http://127.0.0.1:8765/bestmove` | Köprü adresi |
 | `UseBridge` | `true` | `false` = hep dahili Luau motoru |
-| `MovetimeMs` | `500` | Stockfish düşünme süresi (ms) |
+| `MovetimeMs` | `300` | Stockfish düşünme süresi (ms) |
 | `Depth` | `nil` | Verilirse süre yerine derinlik |
 | `SkillLevel` | `nil` | 0–20, `nil` = tam güç |
 | `AutoAnalyze` | `true` | Tahta değişince otomatik analiz |
 | `AutoOnlyMyTurn` | `true` | Otomatik analiz sadece benim sıramda |
-| `PollInterval` | `0.5` | Tahta yoklama aralığı (sn) |
+| `PollInterval` | `0.2` | Tahta yoklama aralığı (sn) |
+| `PlacementStableSec` | `0.2` | Konum bu süre sabit kalınca analiz tetiklenir (taş kayma animasyonu elenir) |
 | `Hotkey` | `RightShift` | Manuel analiz tuşu |
 | `DrawArrow` | `true` | En iyi hamleyi tahtada sağ-tık oku olarak çiz |
 | `ArrowColor` | `nil` | Ok rengi; `nil` = oyun teması (turuncu) |
 | `ArrowAlpha` | `nil` | Ok opaklığı; `nil` = oyun varsayılanı (0.2) |
-| `FallbackDepth` / `FallbackTimeMs` | `4` / `2500` | Dahili motor limiti |
+| `FallbackDepth` / `FallbackTimeMs` | `4` / `1500` | Dahili motor limiti |
 
 Köprüyü de argümanla ayarlayabilirsin:
 `python bridge\stockfish_bridge.py --port 8765 --movetime 300 --stockfish <yol>`

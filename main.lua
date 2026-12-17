@@ -36,18 +36,19 @@ local CONFIG = {
     -- Kopru (stockfish_bridge.py) -----------------------------------------
     BridgeUrl    = "http://127.0.0.1:8765/bestmove",
     UseBridge    = true,     -- false: direkt dahili Luau motorunu kullan
-    MovetimeMs   = 500,      -- Stockfish dusunme suresi (ms)
+    MovetimeMs   = 300,      -- Stockfish dusunme suresi (ms)
     Depth        = nil,      -- ornegin 18; nil = MovetimeMs kullan
     SkillLevel   = nil,      -- 0..20, nil = tam guc (20)
 
     -- Dahili yedek motor ---------------------------------------------------
     FallbackDepth   = 4,     -- iterative deepening azami derinligi
-    FallbackTimeMs  = 2500,  -- yedek motor zaman limiti
+    FallbackTimeMs  = 1500,  -- yedek motor zaman limiti
 
     -- Otomatik analiz ------------------------------------------------------
     AutoAnalyze      = true,
     AutoOnlyMyTurn   = true, -- sadece benim siiramda otomatik analiz et
-    PollInterval     = 0.5,  -- tahta kontrol araligi (sn)
+    PollInterval     = 0.2,  -- tahta kontrol araligi (sn)
+    PlacementStableSec = 0.2, -- konum bu sure sabit kalinca analiz tetiklenir (tas kayma animasyonu filtrelenir)
     Hotkey           = Enum.KeyCode.RightShift,
     EngineScanCooldownSec = 2, -- canli Engine GC taramalari arasi minimum sure
 
@@ -117,8 +118,12 @@ local function sqName(sq)
     return string.char(97 + sqFile[sq]) .. tostring(sqRank[sq] + 1)
 end
 local function parseSq(s) -- "e4" -> sq
-    local f = string.byte(s, 1) - 97
-    local r = tonumber(string.sub(s, 2, 2)) - 1
+    if type(s) ~= "string" or #s < 2 then return nil end
+    local fb = string.byte(s, 1)
+    local rn = tonumber(string.sub(s, 2, 2))
+    if not fb or not rn then return nil end
+    local f = fb - 97
+    local r = rn - 1
     if f < 0 or f > 7 or r < 0 or r > 7 then return nil end
     return r * 8 + f
 end
@@ -446,30 +451,34 @@ local function orderMoves(moves, st)
     table.sort(moves, function(a, b) return a._ord > b._ord end)
 end
 
+-- Fail-soft quiescence: return degeri her zaman o dugumun en iyi skoru;
+-- kokteki alpha-beta penceresiyle birlikte dogru ve hizli calisir.
 local function qsearch(st, alpha, beta, ply, ctx)
     local standPat = evalWhite(st) * st.side
     local inChk = inCheck(st, st.side)
+    local best = inChk and -math.huge or standPat
     if not inChk then
-        if standPat >= beta then return beta end
+        if standPat >= beta then return standPat end
         if standPat > alpha then alpha = standPat end
     end
     if ply >= 10 then return standPat end
     local moves = genLegal(st, not inChk)
     if #moves == 0 then
         if inChk then return -MATE + ply end
-        return standPat
+        return best
     end
     orderMoves(moves, st)
     for _, mv in ipairs(moves) do
         ctx.nodes = ctx.nodes + 1
         if ctx.nodes % 2048 == 0 and os.clock() > ctx.deadline then ctx.aborted = true end
-        if ctx.aborted then return alpha end
+        if ctx.aborted then return best end
         local sc = -qsearch(applyMove(st, mv), -beta, -alpha, ply + 1, ctx)
-        if ctx.aborted then return alpha end
-        if sc >= beta then return beta end
+        if ctx.aborted then return best end
+        if sc > best then best = sc end
         if sc > alpha then alpha = sc end
+        if alpha >= beta then break end
     end
-    return alpha
+    return best
 end
 
 local function negamax(st, depth, alpha, beta, ply, ctx)
@@ -518,8 +527,8 @@ local function rootSearch(st, maxDepth, timeMs)
         end
         table.sort(moves, function(a, b) return (a._ord or 0) > (b._ord or 0) end)
         for _, mv in ipairs(moves) do
-            -- kokte tam pencere: hamle secimi sinir (bound) skorlarina kalmasin
-            local sc = -negamax(applyMove(st, mv), depth - 1, -math.huge, math.huge, 1, ctx)
+            -- kokte alpha-beta penceresi (fail-soft arama ile dogru hamle secimi)
+            local sc = -negamax(applyMove(st, mv), depth - 1, -math.huge, -alpha, 1, ctx)
             if ctx.aborted then break end
             if sc > curScore then curScore, curBest = sc, mv end
             if sc > alpha then alpha = sc end
@@ -761,7 +770,7 @@ end
 
 -- Oyunun canli Engine ornegini GC'de bul: ChessClient'in tuttugu engine,
 -- :getFen() ile tam FEN (castling/en-passant/sira/halfmove dahil) doner.
-local cachedEngine, lastEngineScan = nil, -1e9
+local cachedEngine = nil
 local engineModule = nil
 local function getEngineModule()
     if engineModule then return engineModule end
@@ -774,85 +783,124 @@ local function getEngineModule()
     return engineModule -- nil ise sonraki taramada tekrar denenir (zehirli cache yok)
 end
 
-local function scanEngineCandidates()
-    local out = {}
-    if type(getgc) ~= "function" then return out end
-    local Eng = getEngineModule()
-    local okGc, gc = pcall(getgc, true)
-    if not okGc or type(gc) ~= "table" then return out end
-    for _, v in ipairs(gc) do
-        if type(v) == "table" then
-            local okShape, isEng = pcall(function()
-                if type(rawget(v, "board")) ~= "table" then return false end
-                if type(rawget(v, "side")) ~= "number" then return false end
-                if type(rawget(v, "castling")) ~= "number" then return false end
-                if type(rawget(v, "startFen")) ~= "string" then return false end
-                local mt = getmetatable(v)
-                if Eng == nil then return type(v.getFen) == "function" end
-                return mt == Eng or (mt ~= nil and mt.__index == Eng)
-            end)
-            if okShape and isEng then
-                local okFen, fen = pcall(function() return v:getFen() end)
-                if okFen and type(fen) == "string" and fen:find("/") then
-                    table.insert(out, { inst = v, fen = fen,
-                                        placement = placementToFen(fen),
-                                        ply = rawget(v, "ply") or 0 })
+-- Tek GC taramasi: hem canli Engine orneklerini hem BoardView ornegini bulur.
+-- Iki ayri getgc() taramasi yerine tek gecis (tablo basina pcall yok).
+local scanCache = { at = -1e9, engines = {} }
+local cachedBoardView = nil
+
+local function scanGameInstances(boardGui, force)
+    local now = os.clock()
+    if not force and now - scanCache.at < CONFIG.EngineScanCooldownSec then return end
+    scanCache.at = now
+    scanCache.engines = {}
+    local wantLayer = boardGui and boardGui:FindFirstChild("Arrows")
+    local bvMatch, bvFirst = nil, nil
+    if type(getgc) == "function" then
+        local Eng = getEngineModule()
+        local okGc, gc = pcall(getgc, true)
+        if okGc and type(gc) == "table" then
+            for _, v in ipairs(gc) do
+                if type(v) == "table" then
+                    if type(rawget(v, "arrows")) == "table" then
+                        local layer = rawget(v, "arrowLayer")
+                        if typeof(layer) == "Instance" then
+                            local mt = getmetatable(v)
+                            local idx = mt and mt.__index
+                            if type(idx) == "table" and type(idx.setArrow) == "function" then
+                                if not bvFirst then bvFirst = v end
+                                if wantLayer and layer == wantLayer then bvMatch = v end
+                            end
+                        end
+                    elseif type(rawget(v, "board")) == "table"
+                        and type(rawget(v, "side")) == "number"
+                        and type(rawget(v, "castling")) == "number"
+                        and type(rawget(v, "startFen")) == "string" then
+                        local mt = getmetatable(v)
+                        if Eng == nil or mt == Eng or (mt ~= nil and mt.__index == Eng) then
+                            table.insert(scanCache.engines, v)
+                        end
+                    end
                 end
             end
+        end
+    end
+    cachedBoardView = bvMatch or bvFirst
+end
+
+local function collectEngineMatch(uiPlac)
+    local best = nil
+    for _, inst in ipairs(scanCache.engines) do
+        local ok, fen = pcall(function() return inst:getFen() end)
+        if ok and type(fen) == "string" and fen:find("/", 1, true) then
+            if not uiPlac or placementToFen(fen) == uiPlac then
+                local ply = rawget(inst, "ply") or 0
+                if not best or ply > best.ply then best = { inst = inst, fen = fen, ply = ply } end
+            end
+        end
+    end
+    return best
+end
+
+local function findEngineFen(uiPlac, boardGui)
+    -- once cache (oyun ayni ornegi guncelliyor olabilir; uyumsuzsa referansi tut)
+    if cachedEngine then
+        local ok, fen = pcall(function() return cachedEngine:getFen() end)
+        if ok and type(fen) == "string" and (not uiPlac or placementToFen(fen) == uiPlac) then
+            return fen
+        end
+    end
+    local hit = collectEngineMatch(uiPlac)
+    if hit then cachedEngine = hit.inst; return hit.fen end
+    if os.clock() - scanCache.at < CONFIG.EngineScanCooldownSec then return nil end
+    scanGameInstances(boardGui, true)
+    hit = collectEngineMatch(uiPlac)
+    if hit then cachedEngine = hit.inst; return hit.fen end
+    -- Ilk tarama eslesme bulamazsa bir nefes bekleyip bir kez daha dene:
+    -- oyun canli Engine ornegini her an (yeniden) yaratiyor olabilir.
+    task.wait(0.5)
+    scanGameInstances(boardGui, true)
+    hit = collectEngineMatch(uiPlac)
+    if hit then cachedEngine = hit.inst; return hit.fen end
+    return nil
+end
+
+local function scanEngineCandidates()
+    scanGameInstances(nil, true)
+    local out = {}
+    for _, inst in ipairs(scanCache.engines) do
+        local ok, fen = pcall(function() return inst:getFen() end)
+        if ok and type(fen) == "string" then
+            table.insert(out, { inst = inst, fen = fen,
+                                placement = placementToFen(fen),
+                                ply = rawget(inst, "ply") or 0 })
         end
     end
     return out
 end
 
-local function findEngineFen(uiPlac)
-    -- once cache
-    if cachedEngine then
-        local ok, fen = pcall(function() return cachedEngine:getFen() end)
-        if ok and type(fen) == "string" then
-            if not uiPlac or placementToFen(fen) == uiPlac then
-                return fen
-            end
-        end
-        cachedEngine = nil
-    end
-    if os.clock() - lastEngineScan < CONFIG.EngineScanCooldownSec then return nil end
-    local matches = {}
-    for attempt = 1, 2 do
-        lastEngineScan = os.clock()
-        local cands = scanEngineCandidates()
-        matches = {}
-        for _, c in ipairs(cands) do
-            if not uiPlac or c.placement == uiPlac then table.insert(matches, c) end
-        end
-        if #matches > 0 then break end
-        -- Ilk tarama bos donerse bir nefes bekleyip bir kez daha dene:
-        -- oyun canli Engine ornegini her an (yeniden) yaratiyor olabilir.
-        if attempt == 1 then task.wait(0.5) end
-    end
-    if #matches == 0 then return nil end
-    table.sort(matches, function(a, b) return a.ply > b.ply end)
-    cachedEngine = matches[1].inst
-    return matches[1].fen
-end
-
 -- Tam FEN cozumu ------------------------------------------------------------
 local assumedSide = "w" -- yedek UI yonteminde hamle paritesi takibi
+local assumedSideTrusted = false -- Engine FEN'i bir kez gorulunce parite guvenilir olur
 
 local function resolveFen(boardGui)
     local placement, myColor, unknowns, count, grid = uiPlacement(boardGui)
     buildImageMaps()
     if placement and count >= 2 then
-        local engFen = findEngineFen(placement)
+        local engFen = findEngineFen(placement, boardGui)
         if engFen then
-            return engFen, "oyun Engine.getFen()", sideCharOfFen(engFen) or "w", myColor
+            local side = sideCharOfFen(engFen) or "w"
+            assumedSide, assumedSideTrusted = side, true
+            return engFen, "oyun Engine.getFen()", side, myColor, true
         end
     end
     -- UI okunamadiysa (orn. atlas set): en yuksek ply'li canli engine
     if not placement or (count < 2 and #unknowns > 0) then
-        local engFen = findEngineFen(nil)
+        local engFen = findEngineFen(nil, boardGui)
         if engFen then
+            local side = sideCharOfFen(engFen) or "w"
+            assumedSide, assumedSideTrusted = side, true
             return engFen, "oyun Engine.getFen() (UI dogrulamasiz)",
-                   sideCharOfFen(engFen) or "w", myColor or "w"
+                   side, myColor or "w", true
         end
     end
     if placement then
@@ -862,12 +910,19 @@ local function resolveFen(boardGui)
                 "). Tas seti atlas tabanli olabilir; Engine FEN'i bulunamadigi icin UI yedegi kullaniliyor.", 30)
         end
         local side = CONFIG.FallbackSide
-        if side == "auto" or side == nil then side = assumedSide end
+        local trusted = assumedSideTrusted
+        if side == "auto" or side == nil then
+            if placement == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR" then
+                side, trusted = "w", true -- baslangic konumunda sira her zaman beyaz
+            else
+                side = assumedSide
+            end
+        end
         local castling = grid and inferCastling(grid) or "-"
         local fen = placement .. " " .. side .. " " .. castling .. " - 0 1"
-        return fen, "UI yedegi (side=" .. side .. " varsayilan)", side, myColor
+        return fen, "UI yedegi (side=" .. side .. " varsayilan)", side, myColor, trusted
     end
-    return nil, nil, nil, myColor
+    return nil, nil, nil, myColor, false
 end
 
 --===========================================================================
@@ -877,46 +932,26 @@ end
 -- Ok anahtari "u" ile baslar: oyun clearAnnotations() ile hamlede temizler.
 --===========================================================================
 local ARROW_KEY = "ubestmove"
-local cachedBoardView = nil
+
+local function boardViewIsValid(bv, wantLayer)
+    if not bv or type(bv) ~= "table" then return false end
+    local layer = rawget(bv, "arrowLayer")
+    if type(rawget(bv, "arrows")) ~= "table" then return false end
+    if typeof(layer) ~= "Instance" or layer.Parent == nil then return false end
+    if wantLayer ~= nil and layer ~= wantLayer then return false end
+    return true
+end
 
 local function findBoardView(boardGui)
     local wantLayer = boardGui and boardGui:FindFirstChild("Arrows")
-    if cachedBoardView then
-        local ok, valid = pcall(function()
-            local layer = rawget(cachedBoardView, "arrowLayer")
-            return type(rawget(cachedBoardView, "arrows")) == "table"
-                and typeof(layer) == "Instance" and layer.Parent ~= nil
-                and (wantLayer == nil or layer == wantLayer)
-        end)
-        if ok and valid then return cachedBoardView end
-        cachedBoardView = nil
-    end
-    if type(getgc) ~= "function" then return nil end
-    local okGc, gc = pcall(getgc, true)
-    if not okGc or type(gc) ~= "table" then return nil end
-    local fallback = nil
-    for _, v in ipairs(gc) do
-        if type(v) == "table" then
-            local okShape, isBv, layer = pcall(function()
-                if type(rawget(v, "arrows")) ~= "table" then return false end
-                local lay = rawget(v, "arrowLayer")
-                if typeof(lay) ~= "Instance" then return false end
-                local mt = getmetatable(v)
-                local idx = mt and mt.__index
-                if type(idx) ~= "table" or type(idx.setArrow) ~= "function" then return false end
-                return true, lay
-            end)
-            if okShape and isBv then
-                if wantLayer and layer == wantLayer then
-                    cachedBoardView = v
-                    return v
-                end
-                if not fallback then fallback = v end
-            end
-        end
-    end
-    cachedBoardView = fallback
-    return fallback
+    if boardViewIsValid(cachedBoardView, wantLayer) then return cachedBoardView end
+    -- birlesik tarama (Engine taramasiyla ayni gecis/cache'i kullanir)
+    scanGameInstances(boardGui, false)
+    if boardViewIsValid(cachedBoardView, wantLayer) then return cachedBoardView end
+    if os.clock() - scanCache.at < CONFIG.EngineScanCooldownSec then return nil end
+    scanGameInstances(boardGui, true)
+    if boardViewIsValid(cachedBoardView, wantLayer) then return cachedBoardView end
+    return nil
 end
 
 local function drawBestArrow(boardGui, fromSq, toSq)
@@ -1039,7 +1074,12 @@ local function doAnalyze(reason)
     local bridgeErr = nil
     if CONFIG.UseBridge then
         local res, err = bridgeBestMove(fen)
-        if res then
+        if res and res.uci == "(none)" then
+            -- mat/pat: yasal hamle yok
+            clearBestArrow()
+            warnMsg("Yasal hamle bulunamadi (mat veya pat; oyun bitmis olabilir).")
+            return
+        elseif res then
             bestUci = res.uci
             bestMove = parseUciMove(st, bestUci)
             note = (res.engine or "Stockfish 19") .. " (kopru)"
@@ -1120,24 +1160,43 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
     end
 end))
 
+-- Acilista bir kez arka planda tara: ilk analiz Engine/BoardView onbellegini hazir bulsun
 task.spawn(function()
-    local lastPlacement = nil
+    local ok = pcall(function() scanGameInstances(nil, true) end)
+    if not ok then end
+end)
+
+task.spawn(function()
+    local stablePlacement = nil
+    local candidatePlacement = nil
+    local candidateSince = 0
     while running do
         local ok = pcall(function()
             local boardGui = findBoardGui()
             if boardGui then
                 local placement = uiPlacement(boardGui)
-                if placement and placement ~= lastPlacement then
-                    local first = (lastPlacement == nil)
-                    lastPlacement = placement
-                    if not first then
-                        assumedSide = (assumedSide == "w") and "b" or "w"
-                    end
-                    if CONFIG.AutoAnalyze and not inFlight then
-                        local fen, _src, side, myColor = resolveFen(boardGui)
-                        if fen and fen ~= lastAnalyzedFen then
-                            if not CONFIG.AutoOnlyMyTurn or not myColor or side == myColor then
-                                analyzeNow(first and "otomatik (açılış)" or "otomatik")
+                if placement then
+                    local now = os.clock()
+                    if placement ~= candidatePlacement then
+                        -- tas kayma animasyonu dahil her degisimde sayaci sifirla
+                        candidatePlacement = placement
+                        candidateSince = now
+                    elseif placement ~= stablePlacement
+                        and now - candidateSince >= CONFIG.PlacementStableSec then
+                        local first = (stablePlacement == nil)
+                        stablePlacement = placement
+                        if not first then
+                            assumedSide = (assumedSide == "w") and "b" or "w"
+                        end
+                        if CONFIG.AutoAnalyze and not inFlight then
+                            local fen, _src, side, myColor, trusted = resolveFen(boardGui)
+                            if fen and fen ~= lastAnalyzedFen then
+                                if not trusted then
+                                    warnThrottled("sideUntrusted",
+                                        "Engine FEN'i henuz bulunamadi; sira tahmini guvenilir olmadigi icin otomatik analiz atlandi (RightShift ile manuel yapabilirsin).", 30)
+                                elseif not CONFIG.AutoOnlyMyTurn or not myColor or side == myColor then
+                                    analyzeNow(first and "otomatik (açılış)" or "otomatik")
+                                end
                             end
                         end
                     end
