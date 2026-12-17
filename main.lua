@@ -11,10 +11,15 @@
       3) En iyi hamleyi F9 (Developer Console / cikti) penceresine yazar:
              [RoChess x Stockfish] En iyi hamle: e2e4 (e4)
 
-    Kurulum (2 adim):
-      1) Bilgisayarda:  python stockfish_bridge.py
-             (exe yoksa once:  powershell -ExecutionPolicy Bypass -File download_stockfish.ps1)
-      2) Bu dosyayi executor ile calistir (orn. Madium workspace).
+    Calistirma (loadstring, tek satir):
+      loadstring(game:HttpGet("https://raw.githubusercontent.com/Lexindd/rofish/main/main.lua"))()
+      -- executor httpget kullaniyorsa:
+      -- loadstring(httpget("https://raw.githubusercontent.com/Lexindd/rofish/main/main.lua"))()
+
+    Tam guc (Stockfish 19) icin once bilgisayarda kopruyu baslat:
+      python bridge\stockfish_bridge.py     (repo kokunden)
+      (exe yoksa once:  powershell -ExecutionPolicy Bypass -File .\bridge\download_stockfish.ps1)
+    Kopru kapaliysa script gomulu Luau motoruyla devam eder.
 
     Kullanim:
       - Sira sizdeyken hamle degisince otomatik analiz edip yazar.

@@ -5,9 +5,10 @@ RoChess! x Stockfish 19 - yerel koypru (bridge)
 Roblox (executor) Lua scripti bu sunucuya localhost uzerinden FEN gonderir,
 sunucu Stockfish'i UCI ile calistirir ve en iyi hamleyi JSON olarak doner.
 
-Kurulum:
-    python stockfish_bridge.py
-    # Stockfish exe bulunamazsa:  powershell -ExecutionPolicy Bypass -File download_stockfish.ps1
+Kurulum (repo kokunden):
+    python bridge\\stockfish_bridge.py
+    # Stockfish exe bulunamazsa:
+    #   powershell -ExecutionPolicy Bypass -File .\\bridge\\download_stockfish.ps1
 
 Kullanim:
     POST http://127.0.0.1:8765/bestmove     {"fen": "...", "movetime": 500}
@@ -32,7 +33,7 @@ from urllib.parse import parse_qs, urlparse
 DEFAULT_PORT = 8765
 DEFAULT_MOVETIME_MS = 500
 
-# Aday Stockfish exe konumlari (repo kokune gore)
+# Aday Stockfish exe konumlari (bu dosyanin klasoru ve bir ust klasor = repo koku)
 EXE_CANDIDATES = [
     "stockfish-windows-x86-64-universal.exe",
     os.path.join("stockfish", "stockfish-windows-x86-64-universal.exe"),
@@ -52,10 +53,12 @@ def find_stockfish(explicit=None):
     if env and os.path.isfile(env):
         return env
     here = os.path.dirname(os.path.abspath(__file__))
+    bases = [here, os.path.dirname(here)]  # bridge/ ve repo koku
     for rel in EXE_CANDIDATES:
-        p = os.path.join(here, rel)
-        if os.path.isfile(p):
-            return p
+        for base in bases:
+            p = os.path.join(base, rel)
+            if os.path.isfile(p):
+                return p
     return shutil.which("stockfish")
 
 
@@ -280,7 +283,7 @@ def main():
     path = find_stockfish(args.stockfish)
     if not path:
         print("HATA: Stockfish exe bulunamadi!\n"
-              "  Powershell ile indirin:  .\\download_stockfish.ps1\n"
+              "  Powershell ile indirin (repo kokunden):  .\\bridge\\download_stockfish.ps1\n"
               "  veya --stockfish <yol> verin.", file=sys.stderr)
         sys.exit(1)
     DEFAULTS["movetime"] = args.movetime

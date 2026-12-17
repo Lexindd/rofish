@@ -6,15 +6,16 @@
 .DESCRIPTION
     Exe ~103 MB oldugu icin repoya KONMAZ (.gitignore'da *.exe var).
     Bu script en guncel resmi release'i bulur (tag ornegin sf_19),
-    universal zip'i indirir ve exe'yi .\stockfish\ klasorune koyar.
-    stockfish_bridge.py bu konumu otomatik bulur.
+    universal zip'i indirir ve exe'yi repo kokundeki .\stockfish\ klasorune koyar
+    (bu dosya bridge\ altindadir; varsayilan hedef bir ust klasordur).
+    bridge\stockfish_bridge.py bu konumu otomatik bulur.
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File .\download_stockfish.ps1
-    powershell -ExecutionPolicy Bypass -File .\download_stockfish.ps1 -Force
+    powershell -ExecutionPolicy Bypass -File .\bridge\download_stockfish.ps1
+    powershell -ExecutionPolicy Bypass -File .\bridge\download_stockfish.ps1 -Force
 #>
 param(
-    [string]$DestDir = (Join-Path $PSScriptRoot "stockfish"),
+    [string]$DestDir = (Join-Path (Split-Path $PSScriptRoot -Parent) "stockfish"),
     [switch]$Force
 )
 
@@ -54,4 +55,4 @@ Write-Host "Exe hazir: $ExePath ($([math]::Round((Get-Item $ExePath).Length/1MB,
 
 Write-Host "Dogrulama (uci):"
 "uci`nquit" | & $ExePath 2>&1 | Select-Object -First 3
-Write-Host "Bitti. Simdi kopruyu baslatin:  python stockfish_bridge.py"
+Write-Host "Bitti. Simdi kopruyu baslatin (repo kokunden):  python bridge\stockfish_bridge.py"

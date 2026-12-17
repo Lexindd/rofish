@@ -1,7 +1,22 @@
-# RoChess! x Stockfish 19
+# RoChess! x Stockfish 19 (rofish)
 
 RoChess! tahtasındaki anlık konumu analiz edip **oynanacak en iyi hamleyi F9
-konsoluna** (`print` çıktısı) yazan executor scripti + yerel Stockfish köprüsü.
+konsoluna** yazan loadstring scripti.
+
+## Çalıştır (loadstring)
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Lexindd/rofish/main/main.lua"))()
+```
+
+Executor'ında `game:HttpGet` çalışmazsa:
+
+```lua
+loadstring(httpget("https://raw.githubusercontent.com/Lexindd/rofish/main/main.lua"))()
+```
+
+Çalıştırdığında script tahtayı okur, sırası gelen taraf için en iyi hamleyi
+hesaplar ve F9'a yazar:
 
 ```
 [RoChess x Stockfish] FEN (oyun Engine.getFen()): rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1
@@ -9,69 +24,75 @@ konsoluna** (`print` çıktısı) yazan executor scripti + yerel Stockfish köpr
 [RoChess x Stockfish] Motor: Stockfish 19 (köprü) | Derinlik: 18 | Skor: cp 22 (sıra sahibine göre) | Tetik: otomatik
 ```
 
-## Mimari
-
-Roblox Lua, `.exe` çalıştıramaz; bu yüzden iş bölümü şöyledir:
-
-```
-RoChess! (Roblox)                Bilgisayarın (localhost)
-┌────────────────────┐  HTTP POST  ┌───────────────────────┐  UCI  ┌─────────────┐
-│ rochess_stockfish. │ ──────────▶ │ stockfish_bridge.py   │ ────▶ │ Stockfish 19│
-│ lua                │  /bestmove  │ (127.0.0.1:8765)      │ ◀──── │ (.exe)      │
-│  FEN üret, yazdır  │ ◀────────── │ en iyi hamleyi JSON   │ best- │             │
-└────────────────────┘             └───────────────────────┘ move └─────────────┘
-```
-
-- **FEN kaynağı (birincil):** Oyunun kendi `ReplicatedStorage.Chess.Engine`
-  örneği GC'de bulunup `:getFen()` çağrılır → sıra, rok, en-passant,
-  yarım hamle sayacına kadar birebir doğru FEN. Taş seti (kozmetik) ve
-  tahta yönünden (beyaz/siyah bakış) bağımsızdır.
-- **FEN kaynağı (yedek):** `Board.Pieces` altındaki taş görselleri okunur;
-  görsel id → taş eşlemesi oyunun `Config.PIECE_IMAGES` tablosundan runtime'da
-  kurulur (atlas/spring setleri için `Sprites.rect` kullanılır). Tahta
-  yönü `Board.Coords` yazılarından çıkarılır.
-- **Köprü yoksa yedek:** Lua içine gömülü küçük bir satranç motoru
-  (legal hamle üretimi + alpha-beta + quiescence) en iyi hamleyi yine de
-  hesaplar; Stockfish kadar güçlü değildir ama script onsuz da çalışır.
-
-## Kurulum
-
-1. **Stockfish exe** (yoksa bir kez):
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\download_stockfish.ps1
-   ```
-   Resmi release'ten `stockfish-windows-x86-64-universal` zip'ini indirip
-   exe'yi `stockfish\` klasörüne koyar. Elinde exe varsa köprü onu da bulur:
-   kök dizin, `stockfish\` veya `stockfish-windows-x86-64-universal\stockfish\`
-   altındaki `stockfish-windows-x86-64-universal.exe`.
-2. **Köprüyü başlat** (bilgisayarda, oyun açıkken çalışır durumda olmalı):
-   ```powershell
-   python stockfish_bridge.py
-   ```
-   veya `start_bridge.bat` dosyasına çift tıkla. Şunu görmelisin:
-   ```
-   Stockfish bulundu: ...\stockfish\stockfish-windows-x86-64-universal.exe
-   Motor: Stockfish 19
-   Köprü hazır: http://127.0.0.1:8765/bestmove
-   ```
-3. **Scripti çalıştır:** `rochess_stockfish.lua` dosyasını executor'ına
-   yükle (örn. Madium workspace'ine kopyalayıp `loadfile`/`run` ile çalıştır,
-   ya da içeriği executor'a yapıştır).
-
-Köprü sadece `127.0.0.1` dinler; dışarıya açılmaz.
-
-## Kullanım
-
-- Sıra **sizdeyken** hamle yapıldığında otomatik analiz edip F9'a yazar.
-  (Rakip hamlesine de bakmak istersen `RightShift`.)
+- Sıra **sizdeyken** hamle yapıldığında otomatik analiz eder.
 - **`RightShift`**: sıra kimde olursa olsun o anki konum için anında analiz.
-- **Durdurmak için** scripti yeniden çalıştır ya da executor konsolunda:
+- Durdurmak için scripti yeniden çalıştır ya da:
   ```lua
   RoChessStockfish.stop()
   ```
-- Manuel tetik: `RoChessStockfish.analyze()`
 
-## Ayarlar (`rochess_stockfish.lua` başındaki `CONFIG`)
+> **Not:** Loadstring tek başına yeterlidir — script köprüye ulaşamazsa içindeki
+> Luau motoruyla hamleyi yine yazar. **Tam güç (Stockfish 19)** için aşağıdaki
+> köprüyü de başlatın.
+
+## Tam güç için: Stockfish köprüsü (opsiyonel)
+
+Roblox Lua `.exe` çalıştıramadığı için Stockfish bu yerel köprüyle çağrılır:
+
+```
+RoChess! (loadstring: main.lua)        Bilgisayarın (localhost)
+┌─────────────────────────┐ HTTP POST  ┌───────────────────────┐  UCI  ┌─────────────┐
+│ tahtayı FEN'e çevirir,   │ ─────────▶ │ bridge/               │ ────▶ │ Stockfish 19│
+│ sonucu F9'a yazar        │  /bestmove │ stockfish_bridge.py   │ ◀──── │ (.exe)      │
+└─────────────────────────┘            └───────────────────────┘ best- └─────────────┘
+                                        http://127.0.0.1:8765         move
+```
+
+Repo kökünden:
+
+```powershell
+# 1) Stockfish exe yoksa bir kez indir (~103 MB, repoda tutulmaz)
+powershell -ExecutionPolicy Bypass -File .\bridge\download_stockfish.ps1
+
+# 2) Köprüyü başlat (oyun açıkken çalışır durumda olmalı)
+python bridge\stockfish_bridge.py
+```
+
+veya `bridge\start_bridge.bat` dosyasına çift tıkla. Şunu görmelisin:
+
+```
+Stockfish bulundu: ...\stockfish\stockfish-windows-x86-64-universal.exe
+Motor: Stockfish 19
+Köprü hazır: http://127.0.0.1:8765/bestmove
+```
+
+Köprü sadece `127.0.0.1` dinler; dışarıya açılmaz.
+
+### FEN nasıl üretiliyor?
+
+- **Birincil:** Oyunun kendi `ReplicatedStorage.Chess.Engine` örneği GC'de
+  bulunup `:getFen()` çağrılır → sıra, rok, en-passant, yarım hamle sayacına
+  kadar birebir doğru FEN. Taş seti (kozmetik) ve tahta yönünden
+  (beyaz/siyah bakış) bağımsızdır.
+- **Yedek:** `Board.Pieces` görselleri okunur; görsel→taş eşlemesi
+  `Config.PIECE_IMAGES`'ten runtime'da kurulur (atlas setlerinde
+  `Sprites.rect` kullanılır). Yön, `Board.Coords` yazılarından çıkarılır.
+
+## Repo hiyerarşisi
+
+```
+rofish/
+├── main.lua                  ← loadstring girişi (tek dosya, her şey içinde)
+├── README.md                 ← bu dosya
+├── .gitignore                ← exe / Stockfish klasörleri dışarıda
+└── bridge/
+    ├── stockfish_bridge.py   ← localhost HTTP ↔ UCI köprüsü (salt stdlib)
+    ├── download_stockfish.ps1← Stockfish 19 exe indirir (resmi release)
+    └── start_bridge.bat      ← köprüyü çift tıklamayla başlatır
+stockfish/                    ← indirilen exe buraya gelir (gitignore'lu)
+```
+
+## Ayarlar (`main.lua` başındaki `CONFIG`)
 
 | Ayar | Varsayılan | Açıklama |
 |---|---|---|
@@ -86,38 +107,26 @@ Köprü sadece `127.0.0.1` dinler; dışarıya açılmaz.
 | `Hotkey` | `RightShift` | Manuel analiz tuşu |
 | `FallbackDepth` / `FallbackTimeMs` | `4` / `2500` | Dahili motor limiti |
 
-Köprüyü de argümanla ayarlayabilirsin: `python stockfish_bridge.py --port 8765 --movetime 300 --stockfish <yol>`
+Köprüyü de argümanla ayarlayabilirsin:
+`python bridge\stockfish_bridge.py --port 8765 --movetime 300 --stockfish <yol>`
 
 ## Sorun giderme
 
-- **`Köprüye ulaşılamadı`** → `python stockfish_bridge.py` çalışmıyor demektir;
-  script bu durumda yedek Luau motoruyla devam eder (mesaj en fazla 15 sn'de bir).
-- **F9'da bir şey görünmüyor** → Scriptin çalıştığından emin ol; çıktılar
-  `print`/`warn` ile yazılır, executor'ının "RedirectOutput" ayarı açık olmalı
-  (Madium'da varsayılan açık).
-- **`Bilinmeyen tas görseli`** → Engine FEN'i bulunamadı ve taş setin atlas
-  tabanlı. Normal maşta Engine her zaman eşleşir; oyun/masa ekranında
-  olduğunu kontrol et (`Tahta bulunamadı (ChessUI.Root.Board)` ayrıca yazar).
-- **Köprü: `Stockfish exe bulunamadı`** → `download_stockfish.ps1` çalıştır
-  ya da yolu `--stockfish` ile ver.
+- **`Köprüye ulaşılamadı`** → Köprü çalışmıyor demektir; script yedek Luau
+  motoruyla devam eder (uyarı en fazla 15 sn'de bir yazılır). Başlatmak için:
+  `python bridge\stockfish_bridge.py`
+- **F9'da bir şey görünmüyor** → Çıktılar `print`/`warn` ile yazılır;
+  executor'ının "RedirectOutput" ayarı açık olmalı (Madium'da varsayılan açık).
+- **`Tahta bulunamadı (ChessUI.Root.Board)`** → RoChess! masasında değilsin.
+- **Köprü: `Stockfish exe bulunamadı`** → `.\bridge\download_stockfish.ps1`
+  çalıştır ya da yolu `--stockfish` ile ver.
 
-## Dosyalar
+## GitHub / dağıtım notu
 
-| Dosya | Açıklama |
-|---|---|
-| `rochess_stockfish.lua` | Ana Roblox (executor) scripti |
-| `stockfish_bridge.py` | Localhost HTTP ↔ UCI köprüsü (salt Python stdlib) |
-| `download_stockfish.ps1` | Stockfish 19 exe indirme scripti |
-| `start_bridge.bat` | Köprüyü çift tıklamayla başlatır |
-| `stockfish/` | İndirilen exe buraya gelir (`.gitignore`'da) |
-
-## GitHub notu
-
-Stockfish exe'si ~103 MB olduğu için **repoya konmaz** (`.gitignore`'da
-`*.exe` ve Stockfish klasörleri var; GitHub tek dosya ~100 MB / web yükleme
-limiti bunu reddeder ve repoyu şişirir). Onun yerine
-`download_stockfish.ps1` resmi release'ten her seferinde indirir.
-Bu repo sadece script + köprü + indirme scriptini içerir.
+Bu repo **loadstring ile dağıtım** için tasarlandı: kullanıcıların tek yapması
+gereken yukarıdaki tek satırlık loadstring. Stockfish exe'si (~103 MB)
+repoya konmaz (`.gitignore`'da); köprü kullananlar `download_stockfish.ps1`
+ile resmi release'ten indirir.
 
 ## Köprü API'si (test için)
 
