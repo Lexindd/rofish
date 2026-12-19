@@ -57,7 +57,7 @@ local CONFIG = {
     FallbackTimeMs  = 1000,  -- yedek motor zaman limiti
 
     -- Otomatik oynama (loadstring altindaki ROFISH_AUTO_PLAY bunu ezer) -----
-    AutoPlay         = false, -- true: sira sizdeyken en iyi hamleyi otomatik oyna
+    AutoPlay         = true, -- true: sira sizdeyken en iyi hamleyi otomatik oyna
 
     -- Otomatik analiz ------------------------------------------------------
     AutoAnalyze      = true,
