@@ -1,13 +1,12 @@
-# Motor binary'leri (~103 MB Stockfish, ~5 MB Patricia) repoya konmaz:
-# GitHub tek-dosya limiti (~100 MB) ve web yukleme limiti nedeniyle repoyu sisirir.
-# Indirmek icin:  .\bridge\download_stockfish.ps1  /  .\bridge\download_patricia.ps1
+# Stockfish binary (~103 MB) repoya konmaz: GitHub tek-dosya limiti (~100 MB)
+# ve web yukleme limiti nedeniyle repoyu sisirir.
+# Indirmek icin:  powershell -ExecutionPolicy Bypass -File .\bridge\download_stockfish.ps1
 *.exe
 *.zip
 
-# Indirilen motor dagitimlari (bridge exe'leri burada arar)
+# Indirilen Stockfish dagitimi (bridge exe'yi burada arar)
 stockfish/
 stockfish-windows-x86-64-universal/
-patricia/
 
 # Python
 __pycache__/

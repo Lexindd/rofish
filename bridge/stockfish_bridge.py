@@ -9,12 +9,9 @@ Kurulum (repo kokunden):
     python bridge\\stockfish_bridge.py
     # Stockfish exe bulunamazsa:
     #   powershell -ExecutionPolicy Bypass -File .\\bridge\\download_stockfish.ps1
-    # Patricia exe bulunamazsa ("Aggressive" modu icin):
-    #   powershell -ExecutionPolicy Bypass -File .\\bridge\\download_patricia.ps1
 
 Kullanim:
-    POST http://127.0.0.1:8765/bestmove     {"fen": "...", "movetime": 500, "engine": "stockfish"}
-    # engine: "stockfish" (Best modu) | "patricia" (Aggressive modu)
+    POST http://127.0.0.1:8765/bestmove     {"fen": "...", "movetime": 500}
     GET  http://127.0.0.1:8765/bestmove?fen=...&movetime=500
     GET  http://127.0.0.1:8765/health
 
@@ -48,18 +45,10 @@ ENGINE_CANDIDATES = {
         "stockfish.exe",
         os.path.join("stockfish", "stockfish.exe"),
     ],
-    "patricia": [
-        os.path.join("patricia", "patricia.exe"),
-        os.path.join("patricia", "patricia_v3.exe"),
-        "patricia.exe",
-        "patricia_v3.exe",
-        os.path.join("engines", "patricia.exe"),
-    ],
 }
-ENGINE_ENV = {"stockfish": "STOCKFISH_PATH", "patricia": "PATRICIA_PATH"}
+ENGINE_ENV = {"stockfish": "STOCKFISH_PATH"}
 ENGINE_HINT = {
     "stockfish": ".\\bridge\\download_stockfish.ps1",
-    "patricia": ".\\bridge\\download_patricia.ps1",
 }
 
 
@@ -85,7 +74,7 @@ def find_stockfish(explicit=None):
 
 
 class Stockfish:
-    """Tek UCI sureci, kilitli; bir analiz bitince digeri baslar. (Stockfish/Patricia ortak sinif)"""
+    """Tek UCI sureci, kilitli; bir analiz bitince digeri baslar."""
 
     def __init__(self, path, kind="stockfish"):
         self.path = path
@@ -150,11 +139,7 @@ class Stockfish:
     def analyze(self, fen, movetime_ms=DEFAULT_MOVETIME_MS, depth=None, skill=None):
         with self.lock:
             self.ensure()
-            if self.kind == "patricia":
-                # Patricia: Skill_Level 1..20 zayiflatilmis, 21 = tam guc
-                level = 21 if (skill is None or int(skill) >= 20) else max(1, int(skill))
-                self._send(f"setoption name Skill_Level value {level}")
-            elif skill is not None:
+            if skill is not None:
                 self._send(f"setoption name Skill Level value {int(skill)}")
                 self._send("setoption name UCI_LimitStrength value true")
             else:
@@ -179,8 +164,7 @@ class Stockfish:
                     self.proc = None
                     raise RuntimeError(f"{self.engine_name} sureci aniden kapandi")
                 if line.startswith("info ") and (" depth " in line or " score " in line):
-                    # Stockfish: "info depth 18 ... score cp 32 ..."
-                    # Patricia:  "info multipv 1 depth 15 ... score cp 33 ..."
+                    # ornek: "info depth 18 ... score cp 32 ..."
                     parts = line.split()
                     for i, tok in enumerate(parts[:-1]):
                         if tok == "depth":
@@ -340,17 +324,16 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     global DEFAULTS
-    ap = argparse.ArgumentParser(description="RoChess x Stockfish/Patricia koprusu")
+    ap = argparse.ArgumentParser(description="RoChess x Stockfish 19 koprusu")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--stockfish", default=None, help="stockfish exe yolu")
-    ap.add_argument("--patricia", default=None, help="patricia exe yolu")
     ap.add_argument("--movetime", type=int, default=DEFAULT_MOVETIME_MS,
                     help="varsayilan dusunme suresi (ms)")
     args = ap.parse_args()
 
     DEFAULTS["movetime"] = args.movetime
-    explicit = {"stockfish": args.stockfish, "patricia": args.patricia}
+    explicit = {"stockfish": args.stockfish}
     found_any = False
     for name in ENGINE_CANDIDATES:
         path = find_engine(name, explicit[name])
@@ -363,10 +346,9 @@ def main():
         else:
             print(f"{name} bulunamadi (eksik; indirmek icin: {ENGINE_HINT[name]})", flush=True)
     if not found_any:
-        print("HATA: Hicbir motor (stockfish/patricia) exe'si bulunamadi!\n"
-              "  Powershell ile indirin (repo kokunden):\n"
-              "    .\\bridge\\download_stockfish.ps1\n"
-              "    .\\bridge\\download_patricia.ps1", file=sys.stderr)
+        print("HATA: Stockfish exe'si bulunamadi!\n"
+              "  Powershell ile indirin (repo kokunden):  .\\bridge\\download_stockfish.ps1\n"
+              "  veya --stockfish <yol> verin.", file=sys.stderr)
         sys.exit(1)
     print(f"Kopru hazir: http://{args.host}:{args.port}/bestmove  (kapatmak icin Ctrl+C)", flush=True)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
