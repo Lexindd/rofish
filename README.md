@@ -11,6 +11,11 @@ ikisi de yoksa dahili Luau motoru devreye girer.
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/Lexindd/rofish/main/main.lua"))()
+
+-- Otomatik oynama (isteğe bağlı; her analizde yeniden okunur,
+-- istersen oturum ortasında değiştir):
+ROFISH_AUTO_PLAY = true   -- true: sıra gelince en iyi hamleyi otomatik oyna
+                          -- bu satırı silersen varsayılan kapalı (false)
 ```
 
 Executor'ında `game:HttpGet` çalışmazsa:
@@ -34,6 +39,10 @@ En iyi hamle ayrıca tahtada, sağ tıklayıp sürükleyerek çizdiğin **plan o
 kendiliğinden temizler.
 
 - Sıra **sizdeyken** hamle yapıldığında otomatik analiz eder.
+- **`ROFISH_AUTO_PLAY = true`** ise hesaplanan en iyi hamle sıra sizdeyken
+  otomatik **oynanır** (oyunun kendi akışıyla: online'da `App.playMove`,
+  bot maçlarında `App.onBoardMove`). Varsayılan kapalıdır; açarsan bot senin
+  yerine oynar ve oyun sunucusu bunu loglayabilir.
 - **`RightShift`**: sıra kimde olursa olsun o anki konum için anında analiz.
 - Durdurmak için scripti yeniden çalıştır ya da:
   ```lua
@@ -126,6 +135,7 @@ stockfish/                    ← indirilen exe buraya gelir (gitignore'lu)
 | `MovetimeMs` | `300` | Stockfish düşünme süresi (ms) |
 | `Depth` | `nil` | Verilirse süre yerine derinlik |
 | `SkillLevel` | `nil` | 0–20, `nil` = tam güç |
+| `AutoPlay` | `false` | `true`: sıra sizdeyken en iyi hamleyi otomatik oyna; loadstring altındaki `ROFISH_AUTO_PLAY` bunu ezer (her analizde okunur) |
 | `AutoAnalyze` | `true` | Tahta değişince otomatik analiz |
 | `AutoOnlyMyTurn` | `true` | Otomatik analiz sadece benim sıramda |
 | `PollInterval` | `0.2` | Tahta yoklama aralığı (sn) |

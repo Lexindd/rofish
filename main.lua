@@ -17,6 +17,9 @@
       -- executor httpget kullaniyorsa:
       -- loadstring(httpget("https://raw.githubusercontent.com/Lexindd/rofish/main/main.lua"))()
 
+    Otomatik oynama (loadstring'in altina yaz; her analizde yeniden okunur):
+      ROFISH_AUTO_PLAY = true   -- sira gelince en iyi hamleyi otomatik oyna
+
     Ekstra kurulum gerekmez: oyun motoruyla loadstring-only calisir.
     Stockfish icin bilgisayarda kopruyu baslat (opsiyonel):
       python bridge\stockfish_bridge.py     (repo kokunden)
@@ -53,6 +56,9 @@ local CONFIG = {
     FallbackDepth   = 4,     -- iterative deepening azami derinligi
     FallbackTimeMs  = 1000,  -- yedek motor zaman limiti
 
+    -- Otomatik oynama (loadstring altindaki ROFISH_AUTO_PLAY bunu ezer) -----
+    AutoPlay         = false, -- true: sira sizdeyken en iyi hamleyi otomatik oyna
+
     -- Otomatik analiz ------------------------------------------------------
     AutoAnalyze      = true,
     AutoOnlyMyTurn   = true, -- sadece benim siiramda otomatik analiz et
@@ -88,6 +94,16 @@ end
 local TAG = "[RoChess x Stockfish]"
 local function logMsg(msg) print(TAG .. " " .. msg) end
 local function warnMsg(msg) warn(TAG .. " " .. msg) end
+
+-- Otomatik oynama degiskeni her analizde okunur (loadstring altina yazilir):
+--   ROFISH_AUTO_PLAY = true
+local function currentAutoPlay()
+    if genv then
+        local v = genv.ROFISH_AUTO_PLAY
+        if type(v) == "boolean" then return v end
+    end
+    return CONFIG.AutoPlay == true
+end
 
 local lastWarnAt = {}
 local function warnThrottled(key, msg, cooldown)
@@ -1073,6 +1089,73 @@ local function clearBestArrow()
 end
 
 --===========================================================================
+-- Otomatik oynama: en iyi hamleyi oyunun kendi akisiyla uygula
+-- Online: App.playMove(uci) sunucuya {type="move"} gonderir.
+-- Bot/puzzle vb.: App.onBoardMove(kareNo, kareNo, terfiKodu, false) yedegi.
+-- Kare numaralari BoardView formati: a1=1 .. h8=64 (bizim sq+1).
+--===========================================================================
+local lastPlayedFen = nil
+local appModule = nil
+
+local function getAppModule()
+    if appModule then return appModule end
+    local folder = ReplicatedStorage:FindFirstChild("ChessClient")
+    local mod = folder and folder:FindFirstChild("App")
+    if not mod then return nil end
+    local ok, m = pcall(require, mod)
+    if ok and type(m) == "table" then appModule = m end
+    return appModule
+end
+
+local function tryAutoPlayPlay(boardGui, fen, sideChar, myColor, trusted, bestUci, bestMove)
+    if not trusted then return false end
+    if myColor and sideChar ~= myColor then return false end
+    if not bestUci or fen == lastPlayedFen then return false end
+    -- analiz sirasinda konum degistiyse (rakip hizli oynadiysa) oynama
+    local fen2 = resolveFen(boardGui)
+    if fen2 ~= fen then
+        logMsg("Konum degisti, otomatik hamle iptal.")
+        return false
+    end
+    local app = getAppModule()
+    if not app then
+        warnThrottled("autoPlayNoApp", "App modulu bulunamadi, otomatik hamle oynanamadi.", 15)
+        return false
+    end
+    local uci = bestUci:lower()
+    local played = false
+    if type(app.playMove) == "function" then
+        local ok, res = pcall(app.playMove, uci)
+        played = ok and res == true
+    end
+    if not played and type(app.onBoardMove) == "function" then
+        local fromSq, toSq = nil, nil
+        if bestMove then fromSq, toSq = bestMove.f, bestMove.t end
+        if not fromSq then
+            fromSq = parseSq(uci:sub(1, 2))
+            toSq = parseSq(uci:sub(3, 4))
+        end
+        if fromSq and toSq then
+            local promoCode = 0
+            if bestMove and bestMove.promo and bestMove.promo ~= 0 then
+                promoCode = bestMove.promo
+            elseif #uci >= 5 then
+                promoCode = ABS_BY_CHAR[uci:sub(5, 5)] or 0
+            end
+            local ok2, res2 = pcall(app.onBoardMove, fromSq + 1, toSq + 1, promoCode, false)
+            played = ok2 and res2 == true
+        end
+    end
+    if played then
+        lastPlayedFen = fen
+        logMsg("Oynandi: " .. bestUci)
+    else
+        warnThrottled("autoPlayFail", "Otomatik hamle oynanamadi (App.playMove/onBoardMove basarisiz).", 15)
+    end
+    return played
+end
+
+--===========================================================================
 -- Kopru (stockfish_bridge.py) ile iletisim
 --===========================================================================
 local function executorFn(...)
@@ -1290,7 +1373,7 @@ local function doAnalyze(reason)
         warnThrottled("noBoard", "Tahta bulunamadi (ChessUI.Root.Board). RoChess! masada oldugunu kontrol et.", 15)
         return
     end
-    local fen, source = resolveFen(boardGui)
+    local fen, source, fenSide, fenMyColor, fenTrusted = resolveFen(boardGui)
     if not fen then
         warnThrottled("noFen", "FEN uretilemedi (tahta okunamadi).", 15)
         return
@@ -1378,6 +1461,9 @@ local function doAnalyze(reason)
         if aFrom and aTo and aFrom ~= aTo and drawBestArrow(boardGui, aFrom, aTo) then
             logMsg("Ok cizildi: " .. sqName(aFrom) .. " -> " .. sqName(aTo))
         end
+    end
+    if currentAutoPlay() then
+        tryAutoPlayPlay(boardGui, fen, fenSide, fenMyColor, fenTrusted == true, bestUci, bestMove)
     end
     lastAnalyzedFen = fen
 end
@@ -1485,6 +1571,9 @@ genv.RoChessStockfish = {
         findBoardView = findBoardView,
         gameEngineAnalyse = gameEngineAnalyse,
         drawBestArrow = drawBestArrow,
+        currentAutoPlay = currentAutoPlay,
+        resolveFen = resolveFen,
+        tryAutoPlayPlay = tryAutoPlayPlay,
         clearBestArrow = clearBestArrow,
         perftFen = function(fen, d)
             local st = fenToState(fen)
