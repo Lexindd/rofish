@@ -39,7 +39,7 @@ local CONFIG = {
     -- Oyunun kendi Vortex motoru (birincil yol, loadstring-only):
     -- VortexBot.analyse sunucu motorunu kullanir (derinlik ~18-20), olmazsa
     -- oyunun yerel Bot motoruna duser. Kopru/Stockfish opsiyonel kalir.
-    UseGameEngine     = true,
+    UseGameEngine     = false,
     GameEngineSeconds = 1.0, -- Vortex analyse zaman butcesi (sn); sunucu ~1sn'de depth 18-20 doner
     GameEngineRetryDepthThreshold = 12, -- sonuc bu derinligin altindaysa (yerel motora dusmus olabilir) bir kez daha dene
     GameEngineRetryWaitSec = 1.2, -- sunucu hiz siniri icin retry oncesi bekleme (sn)
@@ -48,7 +48,7 @@ local CONFIG = {
     BridgeUrl    = "http://127.0.0.1:8765/bestmove",
     UseBridge    = true,     -- kopru varsa kullan; yoksa otomatik dahili motor (loadstring-only)
     BridgeProbeIntervalSec = 30, -- kopru kapaliyken yeniden yoklama araligi (sn)
-    MovetimeMs   = 300,      -- motor dusunme suresi (ms)
+    MovetimeMs   = 100,      -- motor dusunme suresi (ms)
     Depth        = nil,      -- ornegin 18; nil = MovetimeMs kullan
     SkillLevel   = nil,      -- 0..20, nil = tam guc (20)
 
@@ -1384,7 +1384,11 @@ local function doAnalyze(reason)
         warnMsg("FEN cozumlenemedi, analiz iptal: " .. fen)
         return
     end
-
+    -- Köprü yoklaması bitene kadar kısa bekle (ilk analiz yanlışlıkla dahili motora düşmesin)
+    if CONFIG.UseBridge and bridgeState == "unknown" then
+        local t0 = os.clock()
+        while bridgeState == "unknown" and os.clock() - t0 < 3 do task.wait(0.05) end
+    end
     local bestUci, bestMove, note, depthTxt, scoreTxt = nil, nil, nil, "?", "?"
     local bridgeErr = nil
     local bridgeAttempted = false
@@ -1423,6 +1427,14 @@ local function doAnalyze(reason)
             bridgeEngines = {}
             lastBridgeProbe = os.clock()
         end
+    end
+
+    -- Köprüden hamle gelmediyse zayıf dahili motora düşme, uyarı verip çık
+    if not bestUci and CONFIG.UseBridge and not CONFIG.AllowInternalFallback then
+        warnThrottled("noBridgeNoMove",
+            "Köprü kapalı veya cevap vermedi" .. (bridgeErr and (" (" .. tostring(bridgeErr) .. ")") or "") ..
+            ", hamle üretilmedi. python bridge\\stockfish_bridge.py çalıştır.", 10)
+        return
     end
 
     if not bestUci then
