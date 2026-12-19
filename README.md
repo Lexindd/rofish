@@ -117,7 +117,9 @@ stockfish/                    ← indirilen exe buraya gelir (gitignore'lu)
 | Ayar | Varsayılan | Açıklama |
 |---|---|---|
 | `UseGameEngine` | `true` | Oyunun Vortex sunucu motorunu (`VortexBot.analyse`) birincil yol olarak kullan |
-| `GameEngineSeconds` | `0.5` | Oyun motoru zaman bütçesi (sn); sunucu genelde ~1 sn'de depth 18-20 döner |
+| `GameEngineSeconds` | `1.0` | Oyun motoru zaman bütçesi (sn); sunucu genelde ~1 sn'de depth 18-20 döner |
+| `GameEngineRetryDepthThreshold` | `12` | Sonuç bu derinliğin altındaysa (yerel motora düşmüş olabilir) sunucu bir kez daha denenir |
+| `GameEngineRetryWaitSec` | `1.2` | Retry öncesi bekleme (sn); sunucu hız sınırına takılmamak için |
 | `BridgeUrl` | `http://127.0.0.1:8765/bestmove` | Köprü adresi |
 | `BridgeProbeIntervalSec` | `30` | Köprü kapalıyken yeniden yoklama aralığı (sn); kapalıyken analizler beklemeden oyun/dahili motora düşer |
 | `UseBridge` | `true` | `false` = köprüyü hiç kullanma (hep oyun/dahili motor) |

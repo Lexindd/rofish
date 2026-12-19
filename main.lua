@@ -37,7 +37,9 @@ local CONFIG = {
     -- VortexBot.analyse sunucu motorunu kullanir (derinlik ~18-20), olmazsa
     -- oyunun yerel Bot motoruna duser. Kopru/Stockfish opsiyonel kalir.
     UseGameEngine     = true,
-    GameEngineSeconds = 0.5, -- Vortex analyse zaman butcesi (sn)
+    GameEngineSeconds = 1.0, -- Vortex analyse zaman butcesi (sn); sunucu ~1sn'de depth 18-20 doner
+    GameEngineRetryDepthThreshold = 12, -- sonuc bu derinligin altindaysa (yerel motora dusmus olabilir) bir kez daha dene
+    GameEngineRetryWaitSec = 1.2, -- sunucu hiz siniri icin retry oncesi bekleme (sn)
 
     -- Kopru (stockfish_bridge.py) -----------------------------------------
     BridgeUrl    = "http://127.0.0.1:8765/bestmove",
@@ -1178,8 +1180,10 @@ local function bridgeEngineAvailable(engineName)
 end
 
 -- Oyunun kendi motoru: VortexBot.analyse(startFen, moves, seconds)
--- Sunucu (VortexAnalyse remote) -> {best, score, mate, depth, nodes}
--- Sunucu yanit vermezse modulun kendisi yerel Bot.analyse'e duser.
+-- Sunucu (VortexAnalyse remote) -> {best, score, mate, depth, nodes} (depth ~18-20)
+-- Sunucu yanit vermezse (hiz siniri vb.) modulun kendisi yerel Bot.analyse'e duser (depth ~6-7).
+-- Siga gorunen (yerel) sonucu tespit edip kisa beklemeyle bir kez daha sunucuyu deneriz:
+-- max guc icin onemli olan bu retry adimi; yerel motorun sig arama hamlesi hatali olabilir.
 -- Donus: {uci, depth, score(metin), engine} | "terminal" | nil
 local vortexBotModule = nil
 local function gameEngineAnalyse(fen)
@@ -1192,22 +1196,45 @@ local function gameEngineAnalyse(fen)
         if not ok or type(m) ~= "table" or type(m.analyse) ~= "function" then return nil end
         vortexBotModule = m
     end
-    local ok, res = pcall(function()
-        return vortexBotModule.analyse(fen, {}, CONFIG.GameEngineSeconds or 0.5)
-    end)
-    if not ok or type(res) ~= "table" then return nil end
-    if res.terminal ~= nil and res.best == nil then return "terminal" end
-    if type(res.best) ~= "string" then return nil end
-    -- Skor beyaz acisindan gelir; gosterim icin sira sahibinin acisina cevir
-    local sign = (sideCharOfFen(fen) == "b") and -1 or 1
-    local scoreTxt = nil
-    if res.mate ~= nil then
-        scoreTxt = "mate " .. tostring(math.floor((tonumber(res.mate) or 0) * sign))
-    elseif res.score ~= nil then
-        scoreTxt = "cp " .. tostring(sign * math.floor(tonumber(res.score) or 0))
+    local function callOnce(secs)
+        local ok, res = pcall(function()
+            return vortexBotModule.analyse(fen, {}, secs)
+        end)
+        if not ok or type(res) ~= "table" then return nil end
+        if res.terminal ~= nil and res.best == nil then return "terminal" end
+        if type(res.best) ~= "string" then return nil end
+        -- Skor beyaz acisindan gelir; gosterim icin sira sahibinin acisina cevir
+        local sign = (sideCharOfFen(fen) == "b") and -1 or 1
+        local scoreTxt = nil
+        if res.mate ~= nil then
+            scoreTxt = "mate " .. tostring(math.floor((tonumber(res.mate) or 0) * sign))
+        elseif res.score ~= nil then
+            scoreTxt = "cp " .. tostring(sign * math.floor(tonumber(res.score) or 0))
+        end
+        return { uci = res.best, depth = tonumber(res.depth), score = scoreTxt,
+                 mate = tonumber(res.mate), engine = "oyun Vortex motoru" }
     end
-    return { uci = res.best, depth = tonumber(res.depth), score = scoreTxt,
-             engine = "oyun Vortex motoru" }
+    local secs = CONFIG.GameEngineSeconds or 1.0
+    local first = callOnce(secs)
+    if first == "terminal" or type(first) ~= "table" then return first end
+    -- Sig sonuc (yerel motora dusme) suphesi: mat degilse ve tas coksa bir kez daha dene
+    local depth = first.depth or 0
+    if first.mate == nil and depth < (CONFIG.GameEngineRetryDepthThreshold or 12) then
+        local stmp = fenToState(fen)
+        local pieceCount = 0
+        if stmp then
+            for i = 1, 64 do if stmp.board[i] ~= 0 then pieceCount = pieceCount + 1 end end
+        end
+        if pieceCount > 8 then
+            task.wait(CONFIG.GameEngineRetryWaitSec or 1.2)
+            local second = callOnce(math.max(secs, 1.0))
+            if second == "terminal" then return second end
+            if type(second) == "table" and (second.depth or 0) > depth then
+                return second
+            end
+        end
+    end
+    return first
 end
 
 local function bridgeBestMove(fen)
