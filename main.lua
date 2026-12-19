@@ -22,6 +22,11 @@
       (exe yoksa once:  powershell -ExecutionPolicy Bypass -File .\bridge\download_stockfish.ps1)
     Kopru kapaliysa script gomulu Luau motoruyla devam eder.
 
+    Bot modu (loadstring'in altina yaz; her analizde yeniden okunur):
+      ROFISH_BOT_MODE = "Best"        -- Stockfish: en iyi hamle
+      ROFISH_BOT_MODE = "Aggressive"  -- Patricia: en agresif hamle
+                                      -- (Patricia exe yoksa dahili agresif mod)
+
     Kullanim:
       - Sira sizdeyken hamle degisince otomatik analiz edip yazar.
       - RightShift tusu: sira kimde olursa olsun aninda analiz.
@@ -33,16 +38,22 @@
 ===========================================================================]]
 
 local CONFIG = {
+    -- Bot modu: "Best" (Stockfish) | "Aggressive" (Patricia)
+    -- Loadstring'in altina yazilan ROFISH_BOT_MODE degiskeni bunu ezer ve
+    -- her analizde yeniden okunur (oturum ortasinda degistirilebilir).
+    BotMode      = "Best",
+
     -- Kopru (stockfish_bridge.py) -----------------------------------------
     BridgeUrl    = "http://127.0.0.1:8765/bestmove",
     UseBridge    = true,     -- false: direkt dahili Luau motorunu kullan
-    MovetimeMs   = 300,      -- Stockfish dusunme suresi (ms)
+    MovetimeMs   = 300,      -- motor dusunme suresi (ms)
     Depth        = nil,      -- ornegin 18; nil = MovetimeMs kullan
     SkillLevel   = nil,      -- 0..20, nil = tam guc (20)
 
     -- Dahili yedek motor ---------------------------------------------------
     FallbackDepth   = 4,     -- iterative deepening azami derinligi
     FallbackTimeMs  = 1500,  -- yedek motor zaman limiti
+    AggressiveWindowCp = 150, -- en iyi skorun bu kadar icindeki hamleler arasindan en agresifi secilir
 
     -- Otomatik analiz ------------------------------------------------------
     AutoAnalyze      = true,
@@ -79,6 +90,22 @@ end
 local TAG = "[RoChess x Stockfish]"
 local function logMsg(msg) print(TAG .. " " .. msg) end
 local function warnMsg(msg) warn(TAG .. " " .. msg) end
+
+-- Bot modu her analizde okunur: loadstring altina yazilan
+--   ROFISH_BOT_MODE = "Aggressive"   (veya "Best")
+-- degiskeni burada yakalanir; hic/bos ise CONFIG.BotMode kullanilir.
+local function currentBotMode()
+    local m = nil
+    if genv then m = genv.ROFISH_BOT_MODE end
+    if type(m) ~= "string" or m == "" then m = CONFIG.BotMode end
+    if type(m) == "string" then
+        local low = m:lower()
+        if low == "aggressive" or low == "patricia" or low == "aggro" then
+            return "Aggressive"
+        end
+    end
+    return "Best"
+end
 
 local lastWarnAt = {}
 local function warnThrottled(key, msg, cooldown)
@@ -540,6 +567,116 @@ local function rootSearch(st, maxDepth, timeMs)
         if ctx.aborted or os.clock() > deadline then break end
     end
     return bestMove, bestScore, doneDepth
+end
+
+-- Tum kok hamlelerini skorlayan arama (Aggressive modun havuzu icin).
+-- Derinlik zaman dolmadan tamamlanamazsa bir onceki derinligin skorlari kullanilir.
+local function rootSearchScored(st, maxDepth, timeMs)
+    local moves = genLegal(st, false)
+    if #moves == 0 then return nil, 0 end
+    orderMoves(moves, st)
+    local deadline = os.clock() + (timeMs or 1500) / 1000
+    local scored, doneDepth = nil, 0
+    local prevBest = moves[1]
+    for depth = 1, maxDepth do
+        local ctx = { nodes = 0, aborted = false, deadline = deadline }
+        for _, mv in ipairs(moves) do
+            if mv == prevBest then mv._ord = (mv._ord or 0) + 1e9 end
+        end
+        table.sort(moves, function(a, b) return (a._ord or 0) > (b._ord or 0) end)
+        local cur, curBest, curScore = {}, nil, -math.huge
+        for _, mv in ipairs(moves) do
+            local sc = -negamax(applyMove(st, mv), depth - 1, -math.huge, math.huge, 1, ctx)
+            if ctx.aborted then break end
+            table.insert(cur, { mv = mv, score = sc })
+            if sc > curScore then curScore, curBest = sc, mv end
+        end
+        if not ctx.aborted and #cur == #moves then
+            scored, doneDepth, prevBest = cur, depth, curBest
+            if curScore > MATE - 1000 then break end
+        end
+        if ctx.aborted or os.clock() > deadline then break end
+    end
+    return scored, doneDepth
+end
+
+-- Hamlenin agresiflik skoru: vuruş değeri, şah, terfi, rakip şaha yaklaşma,
+-- piyon ilerletme, tehdit altındaki kareye fedakarca giriş, taş geliştirme.
+local function aggressionScore(st, mv)
+    local piece = st.board[mv.f + 1]
+    if not piece or piece == 0 then return 0 end
+    local abs = math.abs(piece)
+    local score = 0
+    local capVal = mv.cap or 0
+    if capVal ~= 0 then score = score + VALUES[capVal] end
+    if mv.promo and mv.promo ~= 0 then score = score + 300 end
+    if mv.castle then score = score - 60 end
+    local ns = applyMove(st, mv)
+    if inCheck(ns, ns.side) then
+        if #genLegal(ns, false) == 0 then score = score + 5000 else score = score + 150 end
+    end
+    local enemyKing = kingSqOf(ns.board, ns.side)
+    if enemyKing and abs ~= KING then
+        local dFrom = math.abs(sqFile[mv.f] - sqFile[enemyKing]) + math.abs(sqRank[mv.f] - sqRank[enemyKing])
+        local dTo = math.abs(sqFile[mv.t] - sqFile[enemyKing]) + math.abs(sqRank[mv.t] - sqRank[enemyKing])
+        score = score + (dFrom - dTo) * 12
+        local enemyHalf = (st.side == 1 and sqRank[mv.t] >= 4) or (st.side == -1 and sqRank[mv.t] <= 3)
+        if enemyHalf then score = score + 25 end
+    end
+    if abs == PAWN then
+        local advFrom = (st.side == 1) and (sqRank[mv.f] - 1) or (6 - sqRank[mv.f])
+        local advTo = (st.side == 1) and (sqRank[mv.t] - 1) or (6 - sqRank[mv.t])
+        score = score + math.max(0, advTo - advFrom) * 15
+        if mv.dbl then score = score + 20 end
+    end
+    if isAttacked(ns.board, mv.t, ns.side) then
+        local myVal = VALUES[abs]
+        local capValue = (capVal ~= 0) and VALUES[capVal] or 0
+        if myVal > capValue then score = score + math.floor((myVal - capValue) * 0.3) end
+    end
+    if abs ~= PAWN and abs ~= KING
+        and ((st.side == 1 and sqRank[mv.f] <= 1) or (st.side == -1 and sqRank[mv.f] >= 6)) then
+        score = score + 15
+    end
+    return score
+end
+
+-- Patricia tarzi secim: en iyi skorun AggressiveWindowCp icindeki hamleler
+-- arasindan en agresifini secer (mat varsa yalniz mat hamleleri arasindan).
+local function rootSearchAggressive(st, maxDepth, timeMs)
+    local scored, doneDepth = rootSearchScored(st, maxDepth, timeMs)
+    if not scored or #scored == 0 then
+        local mv, sc, d = rootSearch(st, 1, timeMs or 1500)
+        if not mv then return nil, nil, 0, 0 end
+        return mv, sc, d, aggressionScore(st, mv)
+    end
+    local bestScore, bestEntry = -math.huge, nil
+    for _, e in ipairs(scored) do
+        if e.score > bestScore then bestScore, bestEntry = e.score, e end
+    end
+    local window = CONFIG.AggressiveWindowCp or 150
+    local isMate = bestScore > MATE - 1000
+    local pick, pickAgg = nil, -math.huge
+    for _, e in ipairs(scored) do
+        local inPool = isMate and (e.score > MATE - 1000) or (not isMate and e.score >= bestScore - window)
+        if inPool then
+            local agg = aggressionScore(st, e.mv)
+            e.agg = agg
+            if isMate then
+                if not pick or e.score > pick.score or (e.score == pick.score and agg > pickAgg) then
+                    pick, pickAgg = e, agg
+                end
+            else
+                if not pick or agg > pickAgg or (agg == pickAgg and e.score > pick.score) then
+                    pick, pickAgg = e, agg
+                end
+            end
+        end
+    end
+    if not pick then
+        pick, pickAgg = bestEntry, aggressionScore(st, bestEntry.mv)
+    end
+    return pick.mv, pick.score, doneDepth, pickAgg
 end
 
 local function parseUciMove(st, uci)
@@ -1007,9 +1144,10 @@ local function parseBestMoveBody(body)
     return nil
 end
 
-local function bridgeBestMove(fen)
+local function bridgeBestMove(fen, engineName)
     if fen:find('"') or fen:find("\\") then return nil, "gecersiz FEN karakteri" end
-    local body = string.format('{"fen":"%s","movetime":%d', fen, CONFIG.MovetimeMs)
+    if engineName ~= "patricia" and engineName ~= "stockfish" then engineName = "stockfish" end
+    local body = string.format('{"fen":"%s","movetime":%d,"engine":"%s"', fen, CONFIG.MovetimeMs, engineName)
     if CONFIG.Depth then body = body .. string.format(',"depth":%d', CONFIG.Depth) end
     if CONFIG.SkillLevel then body = body .. string.format(',"skill":%d', CONFIG.SkillLevel) end
     body = body .. "}"
@@ -1035,6 +1173,9 @@ local function bridgeBestMove(fen)
     if type(httpgetFn) == "function" then
         local enc = HttpService:UrlEncode(fen)
         local url = CONFIG.BridgeUrl .. "?fen=" .. enc .. "&movetime=" .. tostring(CONFIG.MovetimeMs)
+            .. "&engine=" .. engineName
+        if CONFIG.Depth then url = url .. "&depth=" .. tostring(CONFIG.Depth) end
+        if CONFIG.SkillLevel then url = url .. "&skill=" .. tostring(CONFIG.SkillLevel) end
         local ok, respBody = pcall(httpgetFn, url)
         if ok and type(respBody) == "string" then
             local r = parseBestMoveBody(respBody)
@@ -1070,10 +1211,12 @@ local function doAnalyze(reason)
         return
     end
 
+    local mode = currentBotMode()
+    local engineParam = (mode == "Aggressive") and "patricia" or "stockfish"
     local bestUci, bestMove, note, depthTxt, scoreTxt = nil, nil, nil, "?", "?"
     local bridgeErr = nil
     if CONFIG.UseBridge then
-        local res, err = bridgeBestMove(fen)
+        local res, err = bridgeBestMove(fen, engineParam)
         if res and res.uci == "(none)" then
             -- mat/pat: yasal hamle yok
             clearBestArrow()
@@ -1082,7 +1225,7 @@ local function doAnalyze(reason)
         elseif res then
             bestUci = res.uci
             bestMove = parseUciMove(st, bestUci)
-            note = (res.engine or "Stockfish 19") .. " (kopru)"
+            note = (res.engine or engineParam) .. " (kopru)"
             depthTxt = res.depth and tostring(res.depth) or "?"
             scoreTxt = res.score and tostring(res.score) or "?"
         else
@@ -1092,19 +1235,34 @@ local function doAnalyze(reason)
 
     if not bestUci then
         if CONFIG.UseBridge then
-            warnThrottled("bridgeDown",
-                "Kopruye ulasilamadi (" .. tostring(bridgeErr) ..
-                "). Dahili Luau motoruna geciliyor. Kopru icin: python stockfish_bridge.py", 15)
+            if mode == "Aggressive" then
+                warnThrottled("bridgeDownAgg",
+                    "Patricia/kopruye ulasilamadi (" .. tostring(bridgeErr) ..
+                    "). Dahili agresif moda geciliyor. Kopru icin (repo kokunden): python bridge\\stockfish_bridge.py", 15)
+            else
+                warnThrottled("bridgeDown",
+                    "Kopruye ulasilamadi (" .. tostring(bridgeErr) ..
+                    "). Dahili Luau motoruna geciliyor. Kopru icin (repo kokunden): python bridge\\stockfish_bridge.py", 15)
+            end
         end
-        local mv, sc, d = rootSearch(st, CONFIG.FallbackDepth, CONFIG.FallbackTimeMs)
+        local mv, sc, d, agg = nil, nil, 0, nil
+        if mode == "Aggressive" then
+            mv, sc, d, agg = rootSearchAggressive(st, CONFIG.FallbackDepth, CONFIG.FallbackTimeMs)
+        else
+            mv, sc, d = rootSearch(st, CONFIG.FallbackDepth, CONFIG.FallbackTimeMs)
+        end
         if not mv then
             warnMsg("Yasal hamle bulunamadi (mat/pat olabilir). FEN: " .. fen)
             return
         end
         bestMove, bestUci = mv, moveToUci(mv)
-        note = "dahili Luau motoru (kopru kapali)"
+        note = (mode == "Aggressive") and "dahili agresif motor (Patricia tarzi, Luau)" or "dahili Luau motoru (kopru kapali)"
         depthTxt = tostring(d)
-        scoreTxt = sc and string.format("cp %d", sc) or "?"
+        if mode == "Aggressive" and agg then
+            scoreTxt = string.format("cp %s (agresiflik %d)", sc and tostring(sc) or "?", agg)
+        else
+            scoreTxt = sc and string.format("cp %d", sc) or "?"
+        end
     end
 
     local sanTxt = "?"
@@ -1113,8 +1271,8 @@ local function doAnalyze(reason)
         if okSan and san then sanTxt = san end
     end
     logMsg(string.format("En iyi hamle: %s (%s)", bestUci, sanTxt))
-    logMsg(string.format("Motor: %s | Derinlik: %s | Skor: %s (sira sahibine gore) | Tetik: %s",
-        note, depthTxt, scoreTxt, tostring(reason)))
+    logMsg(string.format("Motor: %s | Mod: %s | Derinlik: %s | Skor: %s (sira sahibine gore) | Tetik: %s",
+        note, mode, depthTxt, scoreTxt, tostring(reason)))
     if CONFIG.DrawArrow then
         local aFrom, aTo = nil, nil
         if bestMove then
@@ -1245,9 +1403,24 @@ genv.RoChessStockfish = {
             local okSan, san = pcall(toSan, st, mv)
             return { uci = moveToUci(mv), san = okSan and san or "?", score = sc, depth = d }
         end,
+        bestAggressiveFromFen = function(fen, depth, timeMs)
+            local st = fenToState(fen)
+            if not st then return nil end
+            local mv, sc, d, agg = rootSearchAggressive(st, depth or CONFIG.FallbackDepth, timeMs or CONFIG.FallbackTimeMs)
+            if not mv then return nil end
+            local okSan, san = pcall(toSan, st, mv)
+            return { uci = moveToUci(mv), san = okSan and san or "?", score = sc, depth = d,
+                     aggression = agg }
+        end,
+        aggressionOfUci = function(fen, uci)
+            local st = fenToState(fen)
+            if not st then return nil end
+            local mv = parseUciMove(st, uci)
+            return mv and aggressionScore(st, mv) or nil
+        end,
     },
 }
 
 logMsg("Yuklendi. F9 konsoluna en iyi hamle yazilacak.")
 logMsg("Sicak tus: RightShift | Otomatik analiz: " .. (CONFIG.AutoAnalyze and "acik" or "kapali") ..
-       " | Kopru: " .. CONFIG.BridgeUrl)
+       " | Mod: " .. currentBotMode() .. " | Kopru: " .. CONFIG.BridgeUrl)

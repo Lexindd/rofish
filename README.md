@@ -1,13 +1,25 @@
-# RoChess! x Stockfish 19 (rofish)
+# RoChess! x Stockfish 19 x Patricia (rofish)
 
-RoChess! tahtasındaki anlık konumu analiz edip **oynanacak en iyi hamleyi F9
-konsoluna** yazan loadstring scripti.
+RoChess! tahtasındaki anlık konumu analiz edip hamleyi F9 konsoluna **ve
+tahtada plan okuyla** gösteren loadstring scripti. İki bot modu var:
+
+- **`"Best"`** → Stockfish 19 ile en iyi hamle
+- **`"Aggressive"`** → Patricia ile en agresif hamle (fedakarlıklar, şahlar)
 
 ## Çalıştır (loadstring)
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/Lexindd/rofish/main/main.lua"))()
+
+-- Bot modu (loadstring'in altındaki değişken; her analizde yeniden okunur,
+-- oturum ortasında değerini değiştirmen yeterli):
+ROFISH_BOT_MODE = "Best"        -- Stockfish: en iyi hamle
+-- ROFISH_BOT_MODE = "Aggressive" -- Patricia: en agresif hamle
 ```
+
+Modlar: `"Best"` (varsayılan) ve `"Aggressive"` (`"Patricia"` da yazılabilir).
+Patricia exe'si yoksa/köprü kapalıysa seçili moda göre dahili Luau motoru devreye girer
+(`Best` → en iyi hamle, `Aggressive` → en agresif hamle).
 
 Executor'ında `game:HttpGet` çalışmazsa:
 
@@ -21,7 +33,7 @@ hesaplar ve F9'a yazar:
 ```
 [RoChess x Stockfish] FEN (oyun Engine.getFen()): rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1
 [RoChess x Stockfish] En iyi hamle: e7e5 (e5)
-[RoChess x Stockfish] Motor: Stockfish 19 (köprü) | Derinlik: 18 | Skor: cp 22 (sıra sahibine göre) | Tetik: otomatik
+[RoChess x Stockfish] Motor: Stockfish 19 (köprü) | Mod: Best | Derinlik: 18 | Skor: cp 22 (sıra sahibine göre) | Tetik: otomatik
 [RoChess x Stockfish] Ok cizildi: e7 -> e5
 ```
 
@@ -37,18 +49,20 @@ kendiliğinden temizler.
   ```
 
 > **Not:** Loadstring tek başına yeterlidir — script köprüye ulaşamazsa içindeki
-> Luau motoruyla hamleyi yine yazar. **Tam güç (Stockfish 19)** için aşağıdaki
-> köprüyü de başlatın.
+> Luau motoruyla hamleyi yine yazar. **Tam güç (Stockfish 19 / Patricia 5.1)** için
+> aşağıdaki köprüyü de başlatın.
 
-## Tam güç için: Stockfish köprüsü (opsiyonel)
+## Tam güç için: motor köprüsü (opsiyonel)
 
-Roblox Lua `.exe` çalıştıramadığı için Stockfish bu yerel köprüyle çağrılır:
+Roblox Lua `.exe` çalıştıramadığı için motorlar bu yerel köprüyle çağrılır
+(köprü her iki motoru da destekler; hangi motorun kullanılacağını istekteki
+`engine` alanı belirler — script bunu `ROFISH_BOT_MODE`'a göre gönderir):
 
 ```
 RoChess! (loadstring: main.lua)        Bilgisayarın (localhost)
 ┌─────────────────────────┐ HTTP POST  ┌───────────────────────┐  UCI  ┌─────────────┐
-│ tahtayı FEN'e çevirir,   │ ─────────▶ │ bridge/               │ ────▶ │ Stockfish 19│
-│ sonucu F9'a yazar        │  /bestmove │ stockfish_bridge.py   │ ◀──── │ (.exe)      │
+│ tahtayı FEN'e çevirir,   │ ─────────▶ │ bridge/               │ ────▶ │ Stockfish / │
+│ sonucu F9'a yazar        │  /bestmove │ stockfish_bridge.py   │ ◀──── │ Patricia    │
 └─────────────────────────┘            └───────────────────────┘ best- └─────────────┘
                                         http://127.0.0.1:8765         move
 ```
@@ -56,8 +70,9 @@ RoChess! (loadstring: main.lua)        Bilgisayarın (localhost)
 Repo kökünden:
 
 ```powershell
-# 1) Stockfish exe yoksa bir kez indir (~103 MB, repoda tutulmaz)
-powershell -ExecutionPolicy Bypass -File .\bridge\download_stockfish.ps1
+# 1) Motor exe'leri yoksa bir kez indir (repoda tutulmaz)
+powershell -ExecutionPolicy Bypass -File .\bridge\download_stockfish.ps1   # Stockfish 19 (~103 MB) -> Best modu
+powershell -ExecutionPolicy Bypass -File .\bridge\download_patricia.ps1    # Patricia 5.1 (~5 MB, AVX2) -> Aggressive modu
 
 # 2) Köprüyü başlat (oyun açıkken çalışır durumda olmalı)
 python bridge\stockfish_bridge.py
@@ -66,10 +81,14 @@ python bridge\stockfish_bridge.py
 veya `bridge\start_bridge.bat` dosyasına çift tıkla. Şunu görmelisin:
 
 ```
-Stockfish bulundu: ...\stockfish\stockfish-windows-x86-64-universal.exe
-Motor: Stockfish 19
+stockfish bulundu: ...\stockfish-windows-x86-64-universal\stockfish\stockfish-windows-x86-64-universal.exe
+Motor (stockfish): Stockfish 19
+patricia bulundu: ...\patricia\patricia.exe
+Motor (patricia): Patricia 5.1
 Köprü hazır: http://127.0.0.1:8765/bestmove
 ```
+
+Patricia'nın v3 (AVX2) sürümü çalışmazsa `.\bridge\download_patricia.ps1 -Variant v2` dene.
 
 Köprü sadece `127.0.0.1` dinler; dışarıya açılmaz.
 
@@ -91,19 +110,22 @@ rofish/
 ├── README.md                 ← bu dosya
 ├── .gitignore                ← exe / Stockfish klasörleri dışarıda
 └── bridge/
-    ├── stockfish_bridge.py   ← localhost HTTP ↔ UCI köprüsü (salt stdlib)
+    ├── stockfish_bridge.py   ← localhost HTTP ↔ UCI köprüsü (Stockfish + Patricia, salt stdlib)
     ├── download_stockfish.ps1← Stockfish 19 exe indirir (resmi release)
+    ├── download_patricia.ps1 ← Patricia 5.1 exe indirir (resmi release, AVX2/v2)
     └── start_bridge.bat      ← köprüyü çift tıklamayla başlatır
-stockfish/                    ← indirilen exe buraya gelir (gitignore'lu)
+stockfish/                    ← Stockfish exe buraya gelir (gitignore'lu)
+patricia/                     ← Patricia exe buraya gelir (gitignore'lu)
 ```
 
 ## Ayarlar (`main.lua` başındaki `CONFIG`)
 
 | Ayar | Varsayılan | Açıklama |
 |---|---|---|
+| `BotMode` | `"Best"` | `"Best"` (Stockfish) \| `"Aggressive"` (Patricia); loadstring altındaki `ROFISH_BOT_MODE` bunu ezer |
 | `BridgeUrl` | `http://127.0.0.1:8765/bestmove` | Köprü adresi |
 | `UseBridge` | `true` | `false` = hep dahili Luau motoru |
-| `MovetimeMs` | `300` | Stockfish düşünme süresi (ms) |
+| `MovetimeMs` | `300` | Motor düşünme süresi (ms) |
 | `Depth` | `nil` | Verilirse süre yerine derinlik |
 | `SkillLevel` | `nil` | 0–20, `nil` = tam güç |
 | `AutoAnalyze` | `true` | Tahta değişince otomatik analiz |
@@ -115,6 +137,7 @@ stockfish/                    ← indirilen exe buraya gelir (gitignore'lu)
 | `ArrowColor` | `nil` | Ok rengi; `nil` = oyun teması (turuncu) |
 | `ArrowAlpha` | `nil` | Ok opaklığı; `nil` = oyun varsayılanı (0.2) |
 | `FallbackDepth` / `FallbackTimeMs` | `4` / `1500` | Dahili motor limiti |
+| `AggressiveWindowCp` | `150` | Dahili agresif modda en iyi skorun bu kadar yakınındaki hamleler arasından seçim |
 
 Köprüyü de argümanla ayarlayabilirsin:
 `python bridge\stockfish_bridge.py --port 8765 --movetime 300 --stockfish <yol>`
@@ -129,13 +152,18 @@ Köprüyü de argümanla ayarlayabilirsin:
 - **`Tahta bulunamadı (ChessUI.Root.Board)`** → RoChess! masasında değilsin.
 - **Köprü: `Stockfish exe bulunamadı`** → `.\bridge\download_stockfish.ps1`
   çalıştır ya da yolu `--stockfish` ile ver.
+- **`Patricia/kopruye ulasilamadi` / `engine bulunamadi: patricia`** →
+  Patricia exe'si yok ya da köprü kapalı; `.\bridge\download_patricia.ps1`
+  çalıştırıp köprüyü başlat. Bu sırada dahili agresif mod devreye girer.
 
 ## GitHub / dağıtım notu
 
 Bu repo **loadstring ile dağıtım** için tasarlandı: kullanıcıların tek yapması
 gereken yukarıdaki tek satırlık loadstring. Stockfish exe'si (~103 MB)
-repoya konmaz (`.gitignore`'da); köprü kullananlar `download_stockfish.ps1`
-ile resmi release'ten indirir.
+repoya konmaz (`.gitignore`'da); köprü kullananlar `download_stockfish.ps1` /
+`download_patricia.ps1` ile resmi release'lerden indirir. Patricia, Adam Kulju'nun
+MIT lisanslı motorudur: https://github.com/Adam-Kulju/Patricia (bu repo bir
+bağlayıcıdır, motor kodu içermez).
 
 ## Köprü API'si (test için)
 
