@@ -3,8 +3,11 @@
 RoChess! tahtasındaki anlık konumu analiz edip hamleyi F9 konsoluna **ve
 tahtada plan okuyla** gösteren loadstring scripti. İki bot modu var:
 
-- **`"Best"`** → Stockfish 19 ile en iyi hamle
-- **`"Aggressive"`** → Patricia ile en agresif hamle (fedakarlıklar, şahlar)
+- **`"Best"`** → önce **oyunun kendi Vortex sunucu motoru** (analiz tahtasının motoru;
+  loadstring-only, ekstra kurulum yok, derinlik ~18-20), olmazsa köprüden Stockfish 19,
+  o da yoksa dahili Luau motoru
+- **`"Aggressive"`** → Patricia ile en agresif hamle (fedakarlıklar, şahlar);
+  Patricia/köprü yoksa dahili agresif mod
 
 ## Çalıştır (loadstring)
 
@@ -13,11 +16,12 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Lexindd/rofish/main/m
 
 -- Bot modu (loadstring'in altındaki değişken; her analizde yeniden okunur,
 -- oturum ortasında değerini değiştirmen yeterli):
-ROFISH_BOT_MODE = "Best"        -- Stockfish: en iyi hamle
+ROFISH_BOT_MODE = "Best"        -- oyun Vortex motoru: en iyi hamle
 -- ROFISH_BOT_MODE = "Aggressive" -- Patricia: en agresif hamle
 ```
 
 Modlar: `"Best"` (varsayılan) ve `"Aggressive"` (`"Patricia"` da yazılabilir).
+`Best` modu oyun sunucusunun Vortex motorunu kullanır — köprüye/exe'ye gerek yok.
 Patricia exe'si yoksa/köprü kapalıysa seçili moda göre dahili Luau motoru devreye girer
 (`Best` → en iyi hamle, `Aggressive` → en agresif hamle).
 
@@ -33,7 +37,7 @@ hesaplar ve F9'a yazar:
 ```
 [RoChess x Stockfish] FEN (oyun Engine.getFen()): rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1
 [RoChess x Stockfish] En iyi hamle: e7e5 (e5)
-[RoChess x Stockfish] Motor: Stockfish 19 (köprü) | Mod: Best | Derinlik: 18 | Skor: cp 22 (sıra sahibine göre) | Tetik: otomatik
+[RoChess x Stockfish] Motor: oyun Vortex motoru | Mod: Best | Derinlik: 20 | Skor: cp 41 (sıra sahibine göre) | Tetik: otomatik
 [RoChess x Stockfish] Ok cizildi: e7 -> e5
 ```
 
@@ -48,9 +52,12 @@ kendiliğinden temizler.
   RoChessStockfish.stop()
   ```
 
-> **Not:** Loadstring tek başına yeterlidir — script köprüye ulaşamazsa içindeki
-> Luau motoruyla hamleyi yine yazar. **Tam güç (Stockfish 19 / Patricia 5.1)** için
-> aşağıdaki köprüyü de başlatın.
+> **Not:** Loadstring tek başına yeterlidir — ekstra bir şey yapmana gerek yok.
+> `Best` modu, oyunun analiz tahtasındaki **Vortex sunucu motorunu** kullanır
+> (oyun sunucusu hesaplar; köprü gerekmez). Köprü yoksa da hata spam'i çıkmaz:
+> script köprüyü açılışta yoklar, yoksa oyun motoruna/dahili motora geçer.
+> Köprüyü sonradan açarsan 30 sn içinde otomatik yakalanır.
+> **Stockfish 19 / Patricia 5.1** için aşağıdaki köprüyü de başlatabilirsin.
 
 ## Tam güç için: motor köprüsü (opsiyonel)
 
@@ -122,8 +129,11 @@ patricia/                     ← Patricia exe buraya gelir (gitignore'lu)
 
 | Ayar | Varsayılan | Açıklama |
 |---|---|---|
-| `BotMode` | `"Best"` | `"Best"` (Stockfish) \| `"Aggressive"` (Patricia); loadstring altındaki `ROFISH_BOT_MODE` bunu ezer |
+| `BotMode` | `"Best"` | `"Best"` (oyun Vortex motoru) \| `"Aggressive"` (Patricia); loadstring altındaki `ROFISH_BOT_MODE` bunu ezer |
+| `UseGameEngine` | `true` | `Best` modunda oyunun Vortex sunucu motorunu (`VortexBot.analyse`) birincil yol olarak kullan |
+| `GameEngineSeconds` | `0.5` | Oyun motoru zaman bütçesi (sn); sunucu genelde ~1 sn'de depth 18-20 döner |
 | `BridgeUrl` | `http://127.0.0.1:8765/bestmove` | Köprü adresi |
+| `BridgeProbeIntervalSec` | `30` | Köprü kapalıyken yeniden yoklama aralığı (sn); kapalıyken analizler beklemeden dahili motora düşer |
 | `UseBridge` | `true` | `false` = hep dahili Luau motoru |
 | `MovetimeMs` | `300` | Motor düşünme süresi (ms) |
 | `Depth` | `nil` | Verilirse süre yerine derinlik |
@@ -136,7 +146,7 @@ patricia/                     ← Patricia exe buraya gelir (gitignore'lu)
 | `DrawArrow` | `true` | En iyi hamleyi tahtada sağ-tık oku olarak çiz |
 | `ArrowColor` | `nil` | Ok rengi; `nil` = oyun teması (turuncu) |
 | `ArrowAlpha` | `nil` | Ok opaklığı; `nil` = oyun varsayılanı (0.2) |
-| `FallbackDepth` / `FallbackTimeMs` | `4` / `1500` | Dahili motor limiti |
+| `FallbackDepth` / `FallbackTimeMs` | `4` / `1000` | Dahili motor limiti |
 | `AggressiveWindowCp` | `150` | Dahili agresif modda en iyi skorun bu kadar yakınındaki hamleler arasından seçim |
 
 Köprüyü de argümanla ayarlayabilirsin:
@@ -144,9 +154,10 @@ Köprüyü de argümanla ayarlayabilirsin:
 
 ## Sorun giderme
 
-- **`Köprüye ulaşılamadı`** → Köprü çalışmıyor demektir; script yedek Luau
-  motoruyla devam eder (uyarı en fazla 15 sn'de bir yazılır). Başlatmak için:
-  `python bridge\stockfish_bridge.py`
+- **Köprü yok / `Failed to connect to 127.0.0.1`** → Köprü çalışmıyor demektir.
+  Bu bir hata değildir: script açılışta bir kez yoklar, yoksa sessizce dahili
+  Luau motoruyla devam eder ("loadstring-only" modu, F9'da bir kez yazar).
+  Stockfish/Patricia gücü için köprüyü başlat: `python bridge\stockfish_bridge.py`
 - **F9'da bir şey görünmüyor** → Çıktılar `print`/`warn` ile yazılır;
   executor'ının "RedirectOutput" ayarı açık olmalı (Madium'da varsayılan açık).
 - **`Tahta bulunamadı (ChessUI.Root.Board)`** → RoChess! masasında değilsin.

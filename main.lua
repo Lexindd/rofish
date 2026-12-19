@@ -5,9 +5,10 @@
       1) Tahtanin anlik durumunu FEN'e cevirir
          (birincil yol: oyunun kendi Chess.Engine.getFen() sonucu,
           yedek yol: Board.Pieces gorsellerinden tahta okuma)
-      2) FEN'i localhost koprusune (stockfish_bridge.py) gonderir,
-         kopru Stockfish 19'u UCI ile calistirip en iyi hamleyi doner.
-         Kopru kapaliysa gomulu Luau motoru devreye girer.
+      2) Hamleyi motorlardan biriyle bulur:
+         Best (varsayilan): once oyunun kendi Vortex sunucu motoru
+           (loadstring-only, derinlik ~18-20) -> kopru/Stockfish -> dahili Luau.
+         Aggressive: once Patricia (kopru) -> dahili agresif Luau modu.
       3) En iyi hamleyi F9 (Developer Console / cikti) penceresine yazar:
              [RoChess x Stockfish] En iyi hamle: e2e4 (e4)
          ve hamleyi tahtada, sag tikla cizilen plan oku olarak cizer.
@@ -17,10 +18,10 @@
       -- executor httpget kullaniyorsa:
       -- loadstring(httpget("https://raw.githubusercontent.com/Lexindd/rofish/main/main.lua"))()
 
-    Tam guc (Stockfish 19) icin once bilgisayarda kopruyu baslat:
+    Ekstra kurulum gerekmez: Best modu oyunun motoruyla loadstring-only calisir.
+    Stockfish/Patricia icin bilgisayarda kopruyu baslat (opsiyonel):
       python bridge\stockfish_bridge.py     (repo kokunden)
       (exe yoksa once:  powershell -ExecutionPolicy Bypass -File .\bridge\download_stockfish.ps1)
-    Kopru kapaliysa script gomulu Luau motoruyla devam eder.
 
     Bot modu (loadstring'in altina yaz; her analizde yeniden okunur):
       ROFISH_BOT_MODE = "Best"        -- Stockfish: en iyi hamle
@@ -43,16 +44,23 @@ local CONFIG = {
     -- her analizde yeniden okunur (oturum ortasinda degistirilebilir).
     BotMode      = "Best",
 
+    -- Oyunun kendi Vortex motoru (Best modunda birincil yol, loadstring-only):
+    -- VortexBot.analyse sunucu motorunu kullanir (derinlik ~18-20), olmazsa
+    -- oyunun yerel Bot motoruna duser. Kopru/Stockfish opsiyonel kalir.
+    UseGameEngine     = true,
+    GameEngineSeconds = 0.5, -- Vortex analyse zaman butcesi (sn)
+
     -- Kopru (stockfish_bridge.py) -----------------------------------------
     BridgeUrl    = "http://127.0.0.1:8765/bestmove",
-    UseBridge    = true,     -- false: direkt dahili Luau motorunu kullan
+    UseBridge    = true,     -- kopru varsa kullan; yoksa otomatik dahili motor (loadstring-only)
+    BridgeProbeIntervalSec = 30, -- kopru kapaliyken yeniden yoklama araligi (sn)
     MovetimeMs   = 300,      -- motor dusunme suresi (ms)
     Depth        = nil,      -- ornegin 18; nil = MovetimeMs kullan
     SkillLevel   = nil,      -- 0..20, nil = tam guc (20)
 
     -- Dahili yedek motor ---------------------------------------------------
     FallbackDepth   = 4,     -- iterative deepening azami derinligi
-    FallbackTimeMs  = 1500,  -- yedek motor zaman limiti
+    FallbackTimeMs  = 1000,  -- yedek motor zaman limiti
     AggressiveWindowCp = 150, -- en iyi skorun bu kadar icindeki hamleler arasindan en agresifi secilir
 
     -- Otomatik analiz ------------------------------------------------------
@@ -433,6 +441,9 @@ end
 local function evalWhite(st)
     local score = 0
     local bishops = { 0, 0 }
+    -- piyon sayilari [dosya][taraf] (0-7 beyaz, 8-15 siyah) + kale dosyalari
+    local pawnCounts = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    local rookFiles = {}
     for sq = 0, 63 do
         local p = st.board[sq + 1]
         if p ~= 0 then
@@ -444,6 +455,8 @@ local function evalWhite(st)
                 local adv = (p > 0) and (r - 1) or (6 - r) -- ilerleme (kendi baslangicindan)
                 bonus = math.max(0, adv) * 8
                 if f == 3 or f == 4 then bonus = bonus + math.max(0, adv) * 3 end -- merkez piyonu
+                local idx = ((p > 0) and f or (8 + f)) + 1
+                pawnCounts[idx] = pawnCounts[idx] + 1
             elseif abs == KNIGHT then
                 local cd = math.abs(f - 3.5) + math.abs(r - 3.5)
                 bonus = math.floor((7 - cd) * 5)
@@ -453,12 +466,39 @@ local function evalWhite(st)
                 bishops[(p > 0) and 1 or 2] = bishops[(p > 0) and 1 or 2] + 1
             elseif abs == ROOK then
                 bonus = ((p > 0 and r == 6) or (p < 0 and r == 1)) and 15 or 0
+                table.insert(rookFiles, (p > 0) and f or (32 + f))
             elseif abs == KING then
                 local homeRank = (p > 0) and 0 or 7
                 if r == homeRank then bonus = -math.floor(math.abs(f - 3.5) * 4)
                 else bonus = -math.floor((math.abs(f - 3.5) + math.abs(r - 3.5)) * 6) end
             end
             score = score + sign * (VALUES[abs] + bonus)
+        end
+    end
+    -- piyon yapisi: ciftlesmis / izole piyon cezasi
+    for sideIdx = 1, 2 do
+        local sign = (sideIdx == 1) and 1 or -1
+        local off = (sideIdx == 1) and 0 or 8
+        for f = 0, 7 do
+            local cnt = pawnCounts[off + f + 1]
+            if cnt >= 2 then score = score - sign * (cnt - 1) * 12 end
+            if cnt > 0 then
+                local left = (f > 0) and pawnCounts[off + f] or 0
+                local right = (f < 7) and pawnCounts[off + f + 2] or 0
+                if left == 0 and right == 0 then score = score - sign * 10 end
+            end
+        end
+    end
+    -- kale dosyalari: yarim-acik / acik dosya bonusu
+    for _, code in ipairs(rookFiles) do
+        local isWhite = code < 32
+        local f = isWhite and code or (code - 32)
+        local sign = isWhite and 1 or -1
+        local ownOff = isWhite and 0 or 8
+        local oppOff = isWhite and 8 or 0
+        if pawnCounts[ownOff + f + 1] == 0 then
+            score = score + sign * 10
+            if pawnCounts[oppOff + f + 1] == 0 then score = score + sign * 10 end
         end
     end
     if bishops[1] >= 2 then score = score + 30 end
@@ -468,11 +508,20 @@ end
 
 local MATE = 100000
 
-local function orderMoves(moves, st)
+local function orderMoves(moves, st, ply, ctx)
     for _, mv in ipairs(moves) do
         local s = 0
         if mv.cap and mv.cap ~= 0 then s = s + 10 * VALUES[mv.cap] - VALUES[math.abs(st.board[mv.f + 1])] / 10 end
         if mv.promo and mv.promo ~= 0 then s = s + 9000 + VALUES[mv.promo] end
+        if ctx and ply then
+            local tag = mv.f * 64 + mv.t
+            local killers = ctx.killers and ctx.killers[ply]
+            if killers then
+                if tag == killers[1] then s = s + 3000
+                elseif tag == killers[2] then s = s + 2000 end
+            end
+            if ctx.history then s = s + math.min(ctx.history[tag] or 0, 1500) end
+        end
         mv._ord = s
     end
     table.sort(moves, function(a, b) return a._ord > b._ord end)
@@ -499,11 +548,21 @@ local function qsearch(st, alpha, beta, ply, ctx)
         ctx.nodes = ctx.nodes + 1
         if ctx.nodes % 2048 == 0 and os.clock() > ctx.deadline then ctx.aborted = true end
         if ctx.aborted then return best end
-        local sc = -qsearch(applyMove(st, mv), -beta, -alpha, ply + 1, ctx)
-        if ctx.aborted then return best end
-        if sc > best then best = sc end
-        if sc > alpha then alpha = sc end
-        if alpha >= beta then break end
+        local ns = applyMove(st, mv)
+        -- delta budama: vuruş, en iyi ihtimalle bile alpha'ya ulasamazsa atla (sah haric)
+        local skip = false
+        if not inChk and mv.cap and mv.cap ~= 0 and not (mv.promo and mv.promo ~= 0) then
+            if standPat + VALUES[mv.cap] + 200 < alpha and not inCheck(ns, ns.side) then
+                skip = true
+            end
+        end
+        if not skip then
+            local sc = -qsearch(ns, -beta, -alpha, ply + 1, ctx)
+            if ctx.aborted then return best end
+            if sc > best then best = sc end
+            if sc > alpha then alpha = sc end
+            if alpha >= beta then break end
+        end
     end
     return best
 end
@@ -511,12 +570,32 @@ end
 local function negamax(st, depth, alpha, beta, ply, ctx)
     if depth <= 0 then return qsearch(st, alpha, beta, ply, ctx) end
     if st.half >= 100 then return 0 end
+    local inChk = inCheck(st, st.side)
+    -- null-move budama: sah degilken ve piyon disi tas varken "pas" gec; yine de beta'yı geciyorsa dal kesilir
+    if depth >= 3 and ply > 0 and not inChk then
+        local hasNM = false
+        for i = 1, 64 do
+            local p = st.board[i]
+            if p ~= 0 then
+                local a = math.abs(p)
+                if a ~= PAWN and a ~= KING and (p > 0) == (st.side > 0) then hasNM = true break end
+            end
+        end
+        if hasNM then
+            local nullSt = { board = st.board, side = -st.side, castling = st.castling,
+                             ep = -1, half = st.half + 1,
+                             full = st.full + ((st.side == -1) and 1 or 0) }
+            local nsc = -negamax(nullSt, depth - 3, -beta, -beta + 1, ply + 1, ctx)
+            if ctx.aborted then return alpha end
+            if nsc >= beta then return nsc end
+        end
+    end
     local moves = genLegal(st, false)
     if #moves == 0 then
-        if inCheck(st, st.side) then return -MATE + ply end
+        if inChk then return -MATE + ply end
         return 0
     end
-    orderMoves(moves, st)
+    orderMoves(moves, st, ply, ctx)
     local best = -math.huge
     for _, mv in ipairs(moves) do
         ctx.nodes = ctx.nodes + 1
@@ -526,7 +605,21 @@ local function negamax(st, depth, alpha, beta, ply, ctx)
         if ctx.aborted then return best end
         if sc > best then best = sc end
         if sc > alpha then alpha = sc end
-        if alpha >= beta then break end
+        if alpha >= beta then
+            -- killer/history guncelle (sessiz hamleler icin)
+            if (not mv.cap or mv.cap == 0) and not (mv.promo and mv.promo ~= 0) then
+                local tag = mv.f * 64 + mv.t
+                if ctx.killers then
+                    ctx.killers[ply] = ctx.killers[ply] or {}
+                    if ctx.killers[ply][1] ~= tag then
+                        ctx.killers[ply][2] = ctx.killers[ply][1]
+                        ctx.killers[ply][1] = tag
+                    end
+                end
+                if ctx.history then ctx.history[tag] = (ctx.history[tag] or 0) + depth * depth end
+            end
+            break
+        end
     end
     return best
 end
@@ -545,8 +638,10 @@ local function rootSearch(st, maxDepth, timeMs)
     orderMoves(moves, st)
     local deadline = os.clock() + (timeMs or 1500) / 1000
     local bestMove, bestScore, doneDepth = moves[1], nil, 0
+    local searchState = { killers = {}, history = {} }
     for depth = 1, maxDepth do
-        local ctx = { nodes = 0, aborted = false, deadline = deadline }
+        local ctx = { nodes = 0, aborted = false, deadline = deadline,
+                      killers = searchState.killers, history = searchState.history }
         local alpha = -math.huge
         local curBest, curScore = nil, -math.huge
         for _, mv in ipairs(moves) do
@@ -578,18 +673,24 @@ local function rootSearchScored(st, maxDepth, timeMs)
     local deadline = os.clock() + (timeMs or 1500) / 1000
     local scored, doneDepth = nil, 0
     local prevBest = moves[1]
+    local searchState = { killers = {}, history = {} }
     for depth = 1, maxDepth do
-        local ctx = { nodes = 0, aborted = false, deadline = deadline }
+        local ctx = { nodes = 0, aborted = false, deadline = deadline,
+                      killers = searchState.killers, history = searchState.history }
         for _, mv in ipairs(moves) do
             if mv == prevBest then mv._ord = (mv._ord or 0) + 1e9 end
         end
         table.sort(moves, function(a, b) return (a._ord or 0) > (b._ord or 0) end)
         local cur, curBest, curScore = {}, nil, -math.huge
+        local alpha = -math.huge
         for _, mv in ipairs(moves) do
-            local sc = -negamax(applyMove(st, mv), depth - 1, -math.huge, math.huge, 1, ctx)
+            -- alpha penceresi: en iyi hamlenin skoru kesin, digerleri sinir degeri;
+            -- havuz secimi (best-150cp) icin yeterli ve cok daha hizli
+            local sc = -negamax(applyMove(st, mv), depth - 1, -math.huge, -alpha, 1, ctx)
             if ctx.aborted then break end
             table.insert(cur, { mv = mv, score = sc })
             if sc > curScore then curScore, curBest = sc, mv end
+            if sc > alpha then alpha = sc end
         end
         if not ctx.aborted and #cur == #moves then
             scored, doneDepth, prevBest = cur, depth, curBest
@@ -1144,6 +1245,113 @@ local function parseBestMoveBody(body)
     return nil
 end
 
+--===========================================================================
+-- Kopru yoklama (loadstring-only deneyimi):
+-- Kopru kapaliyken her analizde baglanmayi beklemeden dogrudan dahili motora
+-- duseriz (request'in ~2 sn'lik connect timeout'una her hamlede takilmamak icin).
+-- Kopru sonradan acilirsa periyodik yoklama ile otomatik yakalanir.
+--===========================================================================
+local bridgeState = "unknown" -- unknown | up | down
+local bridgeEngines = {} -- [motor adi] = true/false (health yanitindan)
+local bridgeProbeInFlight = false
+local lastBridgeProbe = -1e9
+
+local function bridgeHealthUrl()
+    return (CONFIG.BridgeUrl:gsub("/bestmove/?$", "/health"))
+end
+
+local function probeBridge()
+    if bridgeProbeInFlight or not CONFIG.UseBridge then return end
+    bridgeProbeInFlight = true
+    task.spawn(function()
+        local up = false
+        local engines = {}
+        local body = nil
+        local fn = executorFn("request", "http_request", "httprequest")
+        if type(fn) == "function" then
+            local ok, resp = pcall(fn, { Url = bridgeHealthUrl(), Method = "GET" })
+            if ok and type(resp) == "table" and type(resp.Body) == "string"
+                and (resp.StatusCode == nil or resp.StatusCode == 200) then
+                body = resp.Body
+            end
+        else
+            local httpgetFn = executorFn("httpget", "HttpGet", "http_get")
+            if type(httpgetFn) == "function" then
+                local ok, respBody = pcall(httpgetFn, bridgeHealthUrl())
+                if ok and type(respBody) == "string" then body = respBody end
+            end
+        end
+        if body then
+            local okDec, dec = pcall(function() return HttpService:JSONDecode(body) end)
+            if okDec and type(dec) == "table" and dec.ok == true then
+                up = true
+                if type(dec.engines) == "table" then
+                    for name, info in pairs(dec.engines) do
+                        if type(info) == "table" then engines[name] = (info.available == true) end
+                    end
+                end
+            end
+        end
+        bridgeProbeInFlight = false
+        lastBridgeProbe = os.clock()
+        local prev = bridgeState
+        if up then
+            bridgeState = "up"
+            bridgeEngines = engines
+            if prev ~= "up" then
+                local parts = {}
+                if engines.stockfish ~= false then table.insert(parts, "Stockfish") end
+                if engines.patricia == true then table.insert(parts, "Patricia") end
+                logMsg("Kopru bulundu (" .. table.concat(parts, ", ") .. ") - motor modu aktif.")
+            end
+        else
+            bridgeState = "down"
+            bridgeEngines = {}
+            if prev == "up" then
+                warnMsg("Kopru koptu, dahili motor moduna gecildi.")
+            elseif prev == "unknown" then
+                logMsg("Kopru bulunamadi - loadstring-only mod (oyun motoru/dahili motor). Tam guc icin repo kokunden: python bridge\\stockfish_bridge.py")
+            end
+        end
+    end)
+end
+
+local function bridgeEngineAvailable(engineName)
+    local v = bridgeEngines[engineName]
+    if v == nil then return true end -- health parse edilemediyse motoru var say, deneme yapar
+    return v
+end
+
+-- Oyunun kendi motoru: VortexBot.analyse(startFen, moves, seconds)
+-- Sunucu (VortexAnalyse remote) -> {best, score, mate, depth, nodes}
+-- Sunucu yanit vermezse modulun kendisi yerel Bot.analyse'e duser.
+-- Donus: {uci, depth, score(metin), engine} | "terminal" | nil
+local vortexBotModule = nil
+local function gameEngineAnalyse(fen)
+    if not CONFIG.UseGameEngine then return nil end
+    if not vortexBotModule then
+        local chessFolder = ReplicatedStorage:FindFirstChild("Chess")
+        local mod = chessFolder and chessFolder:FindFirstChild("VortexBot")
+        if not mod then return nil end
+        local ok, m = pcall(require, mod)
+        if not ok or type(m) ~= "table" or type(m.analyse) ~= "function" then return nil end
+        vortexBotModule = m
+    end
+    local ok, res = pcall(function()
+        return vortexBotModule.analyse(fen, {}, CONFIG.GameEngineSeconds or 0.5)
+    end)
+    if not ok or type(res) ~= "table" then return nil end
+    if res.terminal ~= nil and res.best == nil then return "terminal" end
+    if type(res.best) ~= "string" then return nil end
+    local scoreTxt = nil
+    if res.mate ~= nil then
+        scoreTxt = "mate " .. tostring(res.mate)
+    elseif res.score ~= nil then
+        scoreTxt = "cp " .. tostring(math.floor(tonumber(res.score) or 0))
+    end
+    return { uci = res.best, depth = tonumber(res.depth), score = scoreTxt, engine = "oyun Vortex motoru" }
+end
+
 local function bridgeBestMove(fen, engineName)
     if fen:find('"') or fen:find("\\") then return nil, "gecersiz FEN karakteri" end
     if engineName ~= "patricia" and engineName ~= "stockfish" then engineName = "stockfish" end
@@ -1215,7 +1423,25 @@ local function doAnalyze(reason)
     local engineParam = (mode == "Aggressive") and "patricia" or "stockfish"
     local bestUci, bestMove, note, depthTxt, scoreTxt = nil, nil, nil, "?", "?"
     local bridgeErr = nil
-    if CONFIG.UseBridge then
+    local bridgeAttempted = false
+    -- 1) Best modu: once oyunun kendi Vortex motoru (loadstring-only, sunucu tarafinda hesaplar)
+    if mode == "Best" and CONFIG.UseGameEngine then
+        local gres = gameEngineAnalyse(fen)
+        if gres == "terminal" then
+            clearBestArrow()
+            warnMsg("Yasal hamle bulunamadi (mat veya pat; oyun bitmis olabilir).")
+            return
+        elseif type(gres) == "table" then
+            bestUci = gres.uci
+            bestMove = parseUciMove(st, bestUci)
+            note = gres.engine
+            depthTxt = gres.depth and tostring(gres.depth) or "?"
+            scoreTxt = gres.score or "?"
+        end
+    end
+    -- 2) Kopru: Best -> Stockfish, Aggressive -> Patricia (varsa ve henuz hamle yoksa)
+    if not bestUci and CONFIG.UseBridge and bridgeState == "up" and bridgeEngineAvailable(engineParam) then
+        bridgeAttempted = true
         local res, err = bridgeBestMove(fen, engineParam)
         if res and res.uci == "(none)" then
             -- mat/pat: yasal hamle yok
@@ -1230,11 +1456,16 @@ local function doAnalyze(reason)
             scoreTxt = res.score and tostring(res.score) or "?"
         else
             bridgeErr = err
+            -- kopru aniden dustu: sonraki analizlerde beklemeden dahili motora dus,
+            -- yoklama 30 sn sonra yeniden denenecek
+            bridgeState = "down"
+            bridgeEngines = {}
+            lastBridgeProbe = os.clock()
         end
     end
 
     if not bestUci then
-        if CONFIG.UseBridge then
+        if bridgeAttempted then
             if mode == "Aggressive" then
                 warnThrottled("bridgeDownAgg",
                     "Patricia/kopruye ulasilamadi (" .. tostring(bridgeErr) ..
@@ -1324,12 +1555,20 @@ task.spawn(function()
     if not ok then end
 end)
 
+-- Kopru yoklamasini baslat (loadstring-only mod aninda netlessin)
+probeBridge()
+
 task.spawn(function()
     local stablePlacement = nil
     local candidatePlacement = nil
     local candidateSince = 0
     while running do
         local ok = pcall(function()
+            -- kopru kapaliyken periyodik yoklama (sonradan acilirsa otomatik yakalanir)
+            if CONFIG.UseBridge and bridgeState == "down"
+                and os.clock() - lastBridgeProbe >= CONFIG.BridgeProbeIntervalSec then
+                probeBridge()
+            end
             local boardGui = findBoardGui()
             if boardGui then
                 local placement = uiPlacement(boardGui)
@@ -1381,6 +1620,7 @@ genv.RoChessStockfish = {
         engineModuleType = function() return type(getEngineModule()) end,
         findEngineFen = findEngineFen,
         findBoardView = findBoardView,
+        gameEngineAnalyse = gameEngineAnalyse,
         drawBestArrow = drawBestArrow,
         clearBestArrow = clearBestArrow,
         perftFen = function(fen, d)
