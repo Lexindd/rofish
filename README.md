@@ -6,8 +6,10 @@ tahtada plan okuyla** gösteren loadstring scripti. İki bot modu var:
 - **`"Best"`** → önce **oyunun kendi Vortex sunucu motoru** (analiz tahtasının motoru;
   loadstring-only, ekstra kurulum yok, derinlik ~18-20), olmazsa köprüden Stockfish 19,
   o da yoksa dahili Luau motoru
-- **`"Aggressive"`** → Patricia ile en agresif hamle (fedakarlıklar, şahlar);
-  Patricia/köprü yoksa dahili agresif mod
+- **`"Aggressive"`** → önce Patricia (köprü varsa); yoksa **oyun motoruyla
+  doğrulanan agresif hamle** (aday hamle oyunun yerel `Bot` motoruyla puan
+  kaybı sınırında doğrulanırsa oynanır, doğrulanamazsa oyun motorunun en iyi
+  hamlesi); oyun motoru da yoksa dahili agresif mod
 
 ## Çalıştır (loadstring)
 
@@ -22,8 +24,9 @@ ROFISH_BOT_MODE = "Best"        -- oyun Vortex motoru: en iyi hamle
 
 Modlar: `"Best"` (varsayılan) ve `"Aggressive"` (`"Patricia"` da yazılabilir).
 `Best` modu oyun sunucusunun Vortex motorunu kullanır — köprüye/exe'ye gerek yok.
-Patricia exe'si yoksa/köprü kapalıysa seçili moda göre dahili Luau motoru devreye girer
-(`Best` → en iyi hamle, `Aggressive` → en agresif hamle).
+Patricia exe'si yoksa/köprü kapalıysa `Aggressive` modu oyun motoruyla doğrulanan
+agresif hamleyi, o da olmazsa oyun motorunun en iyi hamlesini gösterir;
+dahili Luau motoru son çare olarak devreye girer.
 
 Executor'ında `game:HttpGet` çalışmazsa:
 
@@ -148,6 +151,7 @@ patricia/                     ← Patricia exe buraya gelir (gitignore'lu)
 | `ArrowAlpha` | `nil` | Ok opaklığı; `nil` = oyun varsayılanı (0.2) |
 | `FallbackDepth` / `FallbackTimeMs` | `4` / `1000` | Dahili motor limiti |
 | `AggressiveWindowCp` | `150` | Dahili agresif modda en iyi skorun bu kadar yakınındaki hamleler arasından seçim |
+| `AggressiveVerifyWindowCp` | `100` | Oyun motoruyla doğrulamada izin verilen puan kaybı (cp, beyaz açısından) |
 
 Köprüyü de argümanla ayarlayabilirsin:
 `python bridge\stockfish_bridge.py --port 8765 --movetime 300 --stockfish <yol>`
@@ -165,7 +169,8 @@ Köprüyü de argümanla ayarlayabilirsin:
   çalıştır ya da yolu `--stockfish` ile ver.
 - **`Patricia/kopruye ulasilamadi` / `engine bulunamadi: patricia`** →
   Patricia exe'si yok ya da köprü kapalı; `.\bridge\download_patricia.ps1`
-  çalıştırıp köprüyü başlat. Bu sırada dahili agresif mod devreye girer.
+  çalıştırıp köprüyü başlat. Bu sırada oyun motoruyla doğrulanan agresif hamle
+  (veya oyun motorunun en iyi hamlesi) devreye girer.
 
 ## GitHub / dağıtım notu
 
