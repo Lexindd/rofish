@@ -48,7 +48,7 @@ local CONFIG = {
     BridgeUrl    = "http://127.0.0.1:8765/bestmove",
     UseBridge    = true,     -- kopru varsa kullan; yoksa otomatik dahili motor (loadstring-only)
     BridgeProbeIntervalSec = 30, -- kopru kapaliyken yeniden yoklama araligi (sn)
-    MovetimeMs   = 300,      -- motor dusunme suresi (ms)
+    MovetimeMs   = 1000,      -- motor dusunme suresi (ms)
     Depth        = nil,      -- ornegin 18; nil = MovetimeMs kullan
     SkillLevel   = nil,      -- 0..20, nil = tam guc (20)
 
@@ -57,7 +57,7 @@ local CONFIG = {
     FallbackTimeMs  = 1000,  -- yedek motor zaman limiti
 
     -- Otomatik oynama (loadstring altindaki ROFISH_AUTO_PLAY bunu ezer) -----
-    AutoPlay         = true, -- true: sira sizdeyken en iyi hamleyi otomatik oyna
+    AutoPlay         = false, -- true: sira sizdeyken en iyi hamleyi otomatik oyna
 
     -- Otomatik analiz ------------------------------------------------------
     AutoAnalyze      = true,
